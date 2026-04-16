@@ -1,0 +1,60 @@
+import os
+
+# ==========================================
+# Professional 3D Reconstruction Config
+# Optimized for RTX 4060 (8GB VRAM)
+# ==========================================
+
+# --- Input/Output Paths ---
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+IMAGE_DIR = os.path.join(BASE_DIR, "../images/myroom_frames2")
+OUTPUT_DIR = os.path.join(BASE_DIR, "../digital_twin_output_2")
+
+# --- Reconstruction Architecture (4-Phase) ---
+# Phase 1: Local Fragments
+# Phase 2: Global Registration
+# Phase 3: Global Optimization (PGO)
+# Phase 4: Volumetric Integration
+
+# Phase 1: Fragments & Sliding Window
+BATCH_SIZE = 30           # 8GB VRAM limit (DA3-LARGE-1.1)
+BATCH_OVERLAP = 15        # 50% overlap for Sim(3) consensus
+FRAGMENT_SIZE = 100       # Large fragments for warehouse stability
+MAX_IMAGE_DIM = 504       # DA3 native processing resolution
+
+# Phase 2 & 3: Global Alignment (PGO)
+SIM3_CONSENSUS_THRESHOLD = 0.05  # Max error after Umeyama (meters)
+PGO_MAX_ITER = 100              # Global optimization iterations
+VOXEL_SIZE = 0.05               # Alignment voxel size (5cm)
+FITNESS_THRESHOLD = 0.3         # Minimum ICP fitness for edge creation
+PGO_METHOD = "LEVENBERG_MARQUARDT"
+
+# Phase 4: TSDF Volumetric Fusion
+TSDF_VOXEL_SIZE = 0.003         # 3mm high-accuracy detail
+TSDF_TRUNCATION = 0.02          # 2cm truncation for noise rejection
+TSDF_COLOR_TYPE = "RGB8"
+CONFIDENCE_THRESHOLD = 0.6      # DA3 confidence filter (0-1)
+
+# --- Depth Estimation (DA3) ---
+MODEL_NAME = "depth-anything/Depth-Anything-V2-Large-hf"
+NEAR = 0.1
+FAR = 10.0
+DEPTH_SCALE = 1.0
+GLOBAL_DISPARITY_PERCENTILE = 98  # For metric normalization
+
+# --- GPU / VRAM Management ---
+VRAM_WATCHDOG_THRESHOLD = 0.85   # Trigger cleanup at 85% usage
+SUB_BATCH_SIZE = 1               # Per-frame inference sub-batching
+FLUSH_GPU_EVERY_CHUNK = True
+
+# --- Camera Intrinsics ---
+# Default for 35mm film equivalent focal length mapping
+DEFAULT_FOCAL_PX = 1200.0
+FOV_H = 65.0 # Fallback field of view
+
+# --- Export Settings ---
+POISSON_DEPTH = 10              # High-detail meshing (9=standard, 10=professional)
+CLEAN_STATISTICAL_NB = 20       # Outlier removal neighbors
+CLEAN_STATISTICAL_STD = 2.0     # Standard deviation threshold
+CLEAN_RADIUS_NB = 15            # Minimum neighbors in radius
+CLEAN_RADIUS_VAL = 0.05         # Radius (meters)

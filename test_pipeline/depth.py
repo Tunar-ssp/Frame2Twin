@@ -55,7 +55,7 @@ class DepthEngine:
             # DA3 outputs disparity (inverse depth). High value = Close.
             post_processed_output = torch.nn.functional.interpolate(
                 outputs.predicted_depth.unsqueeze(1),
-                size=img.size[::-1], # (w, h)
+                size=img.shape[:2], # (h, w)
                 mode="bicubic",
                 align_corners=False,
             )

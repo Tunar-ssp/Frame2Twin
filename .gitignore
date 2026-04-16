@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+.pytest_cache/
+.mypy_cache/
+
+# Virtual Environment
+.venv/
+venv/
+env/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Outputs (generated assets)
+output/
+output_video/
+outputs/
+twin_output/
+digital_twin_output/
+*.ply
+*.glb
+*.gltf
+*.obj
+*.pcd
+
+# Cache / Temp
+data/*/transforms.json
+ml-pipeline/_cache/
+*.log
+*.npy
+*.npz
+
+# Depth-Anything-3 (external submodule - not my code)
+Depth-Anything-3/
+
+# Other git submodules / external repos
+tiny-cuda-nn/
+nerfstudio/
+gsplat/
+
+# Video frames (extracted from videos)
+images/
+images/*_frames/
+*.mp4
+*.avi
+*.mov
+
+# Merged code dumps (utility output)
+merged_files.txt
+
+# Notebooks (large files)
+notebook.ipynb
+live.ipynb
+test.ipynb

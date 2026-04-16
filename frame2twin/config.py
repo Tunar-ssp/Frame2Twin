@@ -8,7 +8,18 @@ import os
 # --- Input/Output Paths ---
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 IMAGE_DIR = os.path.join(BASE_DIR, "../images/myroom_frames2")
-OUTPUT_DIR = os.path.join(BASE_DIR, "../digital_twin_output_2")
+OUTPUT_DIR = os.path.join(BASE_DIR, "../digital_twin_output") # Default output dir
+
+# --- Performance & Control ---
+TARGET_FPS = 5                    # Target processing FPS to prevent overloading
+CHECKPOINT_INTERVAL = 50          # Dump state every N frames
+LIVE_VISUALIZATION = True         # Show live 3D map while building
+
+# --- Dual-Mode Pipeline ---
+CHUNK_SIZE = 50                   # Frames per RAM chunk before flushing to disk
+OVERLAP_STRIDE = 5                # Overlap tracking stride (Frame N to N-5) for PGO
+CACHE_DIR_NAME = "_cache"         # Sub-directory for cached RGB-D data
+VRAM_FLUSH_INTERVAL = 20          # Flush CUDA cache every N frames during live capture
 
 # --- Reconstruction Architecture (4-Phase) ---
 # Phase 1: Local Fragments
@@ -30,8 +41,8 @@ FITNESS_THRESHOLD = 0.3         # Minimum ICP fitness for edge creation
 PGO_METHOD = "LEVENBERG_MARQUARDT"
 
 # Phase 4: TSDF Volumetric Fusion
-TSDF_VOXEL_SIZE = 0.003         # 3mm high-accuracy detail
-TSDF_TRUNCATION = 0.02          # 2cm truncation for noise rejection
+TSDF_VOXEL_SIZE = 0.015         # 1.5cm high-accuracy detail (RAM friendly)
+TSDF_TRUNCATION = 0.04          # 4cm truncation for noise rejection
 TSDF_COLOR_TYPE = "RGB8"
 CONFIDENCE_THRESHOLD = 0.6      # DA3 confidence filter (0-1)
 

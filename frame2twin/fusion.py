@@ -32,6 +32,15 @@ def unproject_rgbd_to_cloud(rgb, depth, pose, intrinsics, far_clip=None):
     if far_clip is None:
         far_clip = config.FAR
 
+    # Resize depth to intrinsic dimensions if needed (DA3 outputs at DA3_PROCESS_RES)
+    target_size = (intrinsics.width, intrinsics.height)
+    if depth.shape[1] != target_size[0] or depth.shape[0] != target_size[1]:
+        depth = cv2.resize(depth, target_size, interpolation=cv2.INTER_LINEAR)
+
+    # Resize RGB to match intrinsics if needed
+    if rgb.shape[1] != target_size[0] or rgb.shape[0] != target_size[1]:
+        rgb = cv2.resize(rgb, target_size, interpolation=cv2.INTER_LINEAR)
+
     rgb_o3d = o3d.geometry.Image(rgb.astype(np.uint8))
 
     depth_clean = depth.copy()
@@ -98,6 +107,19 @@ class TSDFVolumeBuilder:
             pose_c2w:   4×4 numpy array — camera-to-world transform.
             confidence: Optional numpy float32 array (H, W) in [0, 1].
         """
+        # Ensure dimensions match intrinsic parameters (DA3 outputs 518x294)
+        target_size = (intrinsics.width, intrinsics.height)
+        if depth.shape[1] != target_size[0] or depth.shape[0] != target_size[1]:
+            depth = cv2.resize(depth, target_size, interpolation=cv2.INTER_LINEAR)
+
+        if confidence is not None:
+            if confidence.shape[1] != target_size[0] or confidence.shape[0] != target_size[1]:
+                confidence = cv2.resize(confidence, target_size, interpolation=cv2.INTER_NEAREST)
+
+        # Resize RGB to match intrinsics if needed
+        if rgb.shape[1] != target_size[0] or rgb.shape[0] != target_size[1]:
+            rgb = cv2.resize(rgb, target_size, interpolation=cv2.INTER_LINEAR)
+
         # Clean depth
         depth_clean = depth.copy()
         depth_clean[depth_clean > config.FAR] = 0

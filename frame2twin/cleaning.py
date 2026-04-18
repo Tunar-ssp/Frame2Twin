@@ -54,37 +54,44 @@ def clean_pcd(pcd):
     log.info(f"[Cleaning] Pass 2 (Voxel {config.DOWNSAMPLE_VOXEL_SIZE*1000:.0f}mm): "
              f"{before:,} → {len(pcd.points):,}")
 
-    # ── Pass 3: Statistical Outlier Removal ──
-    # Removes points that are far from their neighbors (sensor noise)
-    before = len(pcd.points)
-    _, ind = pcd.remove_statistical_outlier(
-        nb_neighbors=config.CLEAN_STATISTICAL_NB,
-        std_ratio=config.CLEAN_STATISTICAL_STD
-    )
-    pcd = pcd.select_by_index(ind)
-    log.info(f"[Cleaning] Pass 3 (Statistical, nb={config.CLEAN_STATISTICAL_NB}, "
-             f"std={config.CLEAN_STATISTICAL_STD}): {before:,} → {len(pcd.points):,}")
+    # ── Memory Safeguard ──
+    # KDTree operations (Statistical/Radius outlier removal) require massive RAM.
+    # For a 14M+ point cloud, this will OOM kill a 16GB RAM machine.
+    if len(pcd.points) > getattr(config, 'MAX_CLEANING_POINTS', 5000000):
+        log.warning(f"[Cleaning] Point cloud is massive ({len(pcd.points):,} points). "
+                    f"Skipping slow KDTree outlier removal passes to prevent OOM crash.")
+    else:
+        # ── Pass 3: Statistical Outlier Removal ──
+        # Removes points that are far from their neighbors (sensor noise)
+        before = len(pcd.points)
+        _, ind = pcd.remove_statistical_outlier(
+            nb_neighbors=config.CLEAN_STATISTICAL_NB,
+            std_ratio=config.CLEAN_STATISTICAL_STD
+        )
+        pcd = pcd.select_by_index(ind)
+        log.info(f"[Cleaning] Pass 3 (Statistical, nb={config.CLEAN_STATISTICAL_NB}, "
+                 f"std={config.CLEAN_STATISTICAL_STD}): {before:,} → {len(pcd.points):,}")
 
-    # ── Pass 4: Radius Outlier Removal ──
-    # Removes floating point clusters that don't have enough neighbors
-    before = len(pcd.points)
-    _, ind = pcd.remove_radius_outlier(
-        nb_points=config.CLEAN_RADIUS_NB,
-        radius=config.CLEAN_RADIUS_VAL
-    )
-    pcd = pcd.select_by_index(ind)
-    log.info(f"[Cleaning] Pass 4 (Radius, nb={config.CLEAN_RADIUS_NB}, "
-             f"r={config.CLEAN_RADIUS_VAL*100:.0f}cm): {before:,} → {len(pcd.points):,}")
+        # ── Pass 4: Radius Outlier Removal ──
+        # Removes floating point clusters that don't have enough neighbors
+        before = len(pcd.points)
+        _, ind = pcd.remove_radius_outlier(
+            nb_points=config.CLEAN_RADIUS_NB,
+            radius=config.CLEAN_RADIUS_VAL
+        )
+        pcd = pcd.select_by_index(ind)
+        log.info(f"[Cleaning] Pass 4 (Radius, nb={config.CLEAN_RADIUS_NB}, "
+                 f"r={config.CLEAN_RADIUS_VAL*100:.0f}cm): {before:,} → {len(pcd.points):,}")
 
-    # ── Pass 5: Second Statistical Pass (cleanup residuals) ──
-    # After radius removal, new statistical outliers may emerge
-    before = len(pcd.points)
-    _, ind = pcd.remove_statistical_outlier(
-        nb_neighbors=50,
-        std_ratio=1.0   # Very aggressive second pass
-    )
-    pcd = pcd.select_by_index(ind)
-    log.info(f"[Cleaning] Pass 5 (Final statistical): {before:,} → {len(pcd.points):,}")
+        # ── Pass 5: Second Statistical Pass (cleanup residuals) ──
+        # After radius removal, new statistical outliers may emerge
+        before = len(pcd.points)
+        _, ind = pcd.remove_statistical_outlier(
+            nb_neighbors=50,
+            std_ratio=1.0   # Very aggressive second pass
+        )
+        pcd = pcd.select_by_index(ind)
+        log.info(f"[Cleaning] Pass 5 (Final statistical): {before:,} → {len(pcd.points):,}")
 
     final_count = len(pcd.points)
     removed = initial_count - final_count

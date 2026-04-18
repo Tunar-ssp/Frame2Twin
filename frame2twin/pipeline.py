@@ -30,6 +30,9 @@ from .da3_engine import DA3Engine
 from .checkpoint import CacheManager
 from .gpu import flush_vram, VRAMWatchdog
 from .logger import log
+from . import colmap_sfm
+from . import fusion
+from . import cleaning
 
 
 class ReconstructionPipeline:
@@ -232,10 +235,8 @@ class ReconstructionPipeline:
 
     def _phase1_global_sfm(self):
         """Run global SfM on all images."""
-        from . import colmap_sfm
-
         colmap_dir = os.path.join(self.output_dir, "colmap_workspace")
-        model_txt_dir = os.path.join(colmap_dir, "sparse")
+        model_txt_dir = os.path.join(colmap_dir, "model_txt")
 
         # Checkpoint: reuse existing results if available
         cameras_txt = os.path.join(model_txt_dir, "cameras.txt")
@@ -321,15 +322,16 @@ class ReconstructionPipeline:
 
     def _phase3_tsdf_fusion(self, registered_names, poses, depths_dict, confs_dict,
                              intrinsics_o3d):
-        """Fuse aligned depth maps into a volumetric TSDF model."""
-        from . import fusion
-
+        """Fuse aligned depth maps into a volumetric TSDF model (Chunked)."""
         builder = fusion.TSDFVolumeBuilder()
         n_to_integrate = len(depths_dict)
         log.info(f"[Phase 3] Integrating {n_to_integrate} depth maps...")
 
         integrated = 0
         failed = 0
+        chunk_size = getattr(config, 'TSDF_CHUNK_SIZE', 100)
+        pcds = []
+
         for i, name in enumerate(registered_names):
             if self._interrupted:
                 log.warning("[Phase 3] Interrupted. Extracting partial result...")
@@ -356,11 +358,11 @@ class ReconstructionPipeline:
                 continue
             rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
 
-            # Resize RGB to match depth map dimensions if needed
-            dh, dw = depth_map.shape[:2]
+            # Resize RGB to match intrinsic dimensions (fusion.py handles depth resizing)
+            target_w, target_h = intrinsics_o3d.width, intrinsics_o3d.height
             rh, rw = rgb.shape[:2]
-            if (rh, rw) != (dh, dw):
-                rgb = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_LINEAR)
+            if (rh, rw) != (target_h, target_w):
+                rgb = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
             # Integrate
             try:
@@ -375,21 +377,42 @@ class ReconstructionPipeline:
             if integrated % 25 == 0 or integrated == n_to_integrate:
                 log.info(f"[Phase 3] Integrated {integrated}/{n_to_integrate} frames")
 
+            # Memory Safeguard: Chunking
+            if integrated > 0 and integrated % chunk_size == 0:
+                log.info(f"[Phase 3] Chunk size reached ({chunk_size}). Extracting partial cloud to free RAM...")
+                chunk_pcd = builder.extract_point_cloud()
+                if chunk_pcd and len(chunk_pcd.points) > 0:
+                    pcds.append(chunk_pcd)
+                builder.reset()
+
         if failed > 0:
             log.warning(f"[Phase 3] {failed} frames failed integration")
 
-        log.info(f"[Phase 3] Successfully integrated {integrated} frames")
+        # Extract remaining
+        if builder.frame_count > 0:
+            log.info(f"[Phase 3] Extracting final chunk...")
+            chunk_pcd = builder.extract_point_cloud()
+            if chunk_pcd and len(chunk_pcd.points) > 0:
+                pcds.append(chunk_pcd)
 
-        # Extract point cloud
-        pcd = builder.extract_point_cloud()
+        log.info(f"[Phase 3] Successfully integrated {integrated} frames into {len(pcds)} chunks")
 
-        # Optionally extract mesh
+        # Merge chunks
+        pcd = o3d.geometry.PointCloud()
+        if len(pcds) > 0:
+            for p in pcds:
+                pcd += p
+            log.info(f"[Phase 3] Merged chunks into {len(pcd.points):,} total points")
+            # Downsample to deduplicate overlapping chunk boundaries
+            pcd = pcd.voxel_down_sample(config.DOWNSAMPLE_VOXEL_SIZE)
+            log.info(f"[Phase 3] Final merged downsample: {len(pcd.points):,} points")
+
         mesh = None
         if config.EXPORT_MESH:
-            try:
-                mesh = builder.extract_mesh()
-            except Exception as e:
-                log.warning(f"[Phase 3] Mesh extraction failed: {e}")
+            log.warning("[Phase 3] Mesh export directly from TSDF is disabled in chunked mode.")
+            # If poisson is enabled, it will be done in phase 4 or could be added here
+            if getattr(config, 'POISSON_MESH', False) and len(pcd.points) > 0:
+                mesh = fusion.poisson_reconstruction(pcd)
 
         return pcd, mesh
 
@@ -399,16 +422,11 @@ class ReconstructionPipeline:
 
     def _phase4_export(self, pcd, mesh=None):
         """Clean the point cloud and export to PLY."""
-        from . import cleaning
-
         log.info("[Phase 4] Cleaning and denoising point cloud...")
         initial_count = len(pcd.points)
 
         # 1. Multi-pass cleaning
         pcd = cleaning.clean_pcd(pcd)
-
-        # 2. Downsample for efficiency
-        pcd = pcd.voxel_down_sample(config.DOWNSAMPLE_VOXEL_SIZE)
 
         final_count = len(pcd.points)
         log.info(f"[Phase 4] Point cloud: {initial_count:,} → {final_count:,} after cleaning")

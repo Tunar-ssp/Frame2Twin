@@ -147,6 +147,7 @@ def run_colmap_sfm(image_dir, workspace_dir, max_image_dim=None, image_list_path
         "camera_model": "PINHOLE",
         "default_focal_length_factor": 0.8,
     }
+
     mapper_options = {}
 
     model = reconstruction.main(

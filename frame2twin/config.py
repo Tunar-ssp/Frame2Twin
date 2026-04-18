@@ -149,7 +149,8 @@ CLEAN_STATISTICAL_NB = 30
 CLEAN_STATISTICAL_STD = 1.2
 CLEAN_RADIUS_NB = 20
 CLEAN_RADIUS_VAL = 0.05
-DOWNSAMPLE_VOXEL_SIZE = 0.005  # 5mm final point density
+DOWNSAMPLE_VOXEL_SIZE = 0.02  # Match TSDF voxel size for true deduplication
+MAX_CLEANING_POINTS = 5000000 # Skip slow KDTree cleaning if points > this
 
 # ======================================================================
 # Export Options

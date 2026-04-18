@@ -86,7 +86,7 @@ class TSDFVolumeBuilder:
         print(f"[TSDF] Initialized ScalableTSDFVolume "
               f"(voxel={voxel_length*100:.1f}cm, trunc={sdf_trunc*100:.1f}cm)")
 
-    def integrate(self, rgb, depth, intrinsics, pose_c2w):
+    def integrate(self, rgb, depth, intrinsics, pose_c2w, confidence=None):
         """
         Integrate one RGB-D frame into the TSDF volume.
 
@@ -95,11 +95,17 @@ class TSDFVolumeBuilder:
             depth:      numpy float32 array (H, W) in meters.
             intrinsics: Open3D PinholeCameraIntrinsic.
             pose_c2w:   4x4 numpy array — camera-to-world transform.
+            confidence: Optional numpy float32 array (H, W) in [0, 1].
+                        Pixels below DA3_CONF_THRESHOLD are zeroed out.
         """
         # Clean depth
         depth_clean = depth.copy()
         depth_clean[depth_clean > config.FAR] = 0
         depth_clean[depth_clean < config.NEAR] = 0
+
+        # Confidence filtering — zero out low-confidence pixels
+        if confidence is not None:
+            depth_clean[confidence < config.DA3_CONF_THRESHOLD] = 0
 
         # Convert to Open3D formats
         rgb_o3d = o3d.geometry.Image(rgb.astype(np.uint8))

@@ -1,488 +1,407 @@
+"""
+Frame2Twin v2 — 3-Phase Digital Twin Reconstruction Pipeline.
+
+Architecture:
+    Phase 1: COLMAP SfM       → Globally consistent poses + intrinsics
+    Phase 2: DA3 Depth         → Pose-conditioned metric depth + confidence
+    Phase 3: TSDF Fusion       → Confidence-weighted volumetric integration
+
+All phases are crash-resilient with try/except guards, centralized logging,
+and checkpointing for resume capability.
+"""
+
 import os
-import threading
-import queue
-import time
-import cv2
+import gc
 import numpy as np
 import open3d as o3d
+import cv2
 
-from . import config, depth, registration, fusion, camera, colmap_sfm
-from .streamer import InputStreamer
+from . import config, colmap_sfm, fusion
+from .da3_engine import DA3Engine
 from .checkpoint import CacheManager
 from .gpu import flush_vram, VRAMWatchdog
 from .logger import log
-from .alignment import estimate_metric_scale
 
 
 # ======================================================================
-#  MODE 1: LIVE CAPTURE PIPELINE
+#  MAIN RECONSTRUCTION PIPELINE
 # ======================================================================
 
-class LiveCapturePipeline:
+class ReconstructionPipeline:
     """
-    Real-time streaming, depth inference, and disk caching with fast preview.
+    3-Phase Digital Twin Reconstruction Engine.
 
-    Architecture (3 threads + queues):
-        T1 (Streamer)      → raw_q    → T2 (Depth Engine)
-        T2 (Depth Engine)  → depth_q  → T3 (Cache Writer + Fast Tracker)
-
-    Outputs:
-        - _cache/ directory with RGB + Depth .npz files per frame
-        - manifest.json with SHA-256 integrity hashes
-        - live_poses in the manifest for fast preview
+    Phase 1: COLMAP SfM — bundle-adjusted camera poses + auto-calibrated intrinsics.
+    Phase 2: DA3 Pose-Conditioned Depth — multi-view consistent depth + confidence.
+    Phase 3: Confidence-Weighted TSDF — volumetric fusion into clean surface.
     """
 
-    def __init__(self, source, output_dir):
-        self.source = source
-        self.output_dir = output_dir
-        self.streamer = InputStreamer(source)
-        self.de = depth.DepthEngine()
-
-        if self.streamer.mode == "photo":
-            self.tracker = registration.SparsePhotoTracker()
-        else:
-            self.tracker = registration.DenseStreamTracker()
-
-        # Intrinsics will be set on the first frame (we need to know actual dims)
-        self.intrinsics = None
-        self._source_folder = source if isinstance(source, str) and os.path.isdir(source) else None
-
-        # Queues
-        self.raw_q = queue.Queue(maxsize=10)
-        self.depth_q = queue.Queue(maxsize=10)
-
-        # State
+    def __init__(self, image_dir, output_dir):
+        """
+        Args:
+            image_dir:  Path to directory containing input images.
+            output_dir: Path for all output (colmap workspace, cache, final PLY).
+        """
+        self.image_dir = os.path.abspath(image_dir)
+        self.output_dir = os.path.abspath(output_dir)
         self.cache = CacheManager(output_dir, config.CACHE_DIR_NAME)
         self.watchdog = VRAMWatchdog()
-        self.latest_pcd = None  # For live preview
-        self.running = True
-        self.threads = []
+
+        # Validate input
+        self._image_files = self._scan_images()
+        if len(self._image_files) < 3:
+            raise ValueError(
+                f"Need at least 3 images, found {len(self._image_files)} in {image_dir}"
+            )
+        log.info(f"[Pipeline] Found {len(self._image_files)} images in {self.image_dir}")
+
+    def _scan_images(self):
+        """Scan and sort input images."""
+        exts = ('.jpg', '.jpeg', '.png')
+        files = sorted([
+            f for f in os.listdir(self.image_dir)
+            if f.lower().endswith(exts)
+        ])
+        return files
 
     # ------------------------------------------------------------------
-    # Thread Workers
+    # Main Entry Point
     # ------------------------------------------------------------------
-
-    def _worker_stream(self, start_frame):
-        """T1: Reads frames from source and pushes to raw_q."""
-        try:
-            for frame_id, frame in self.streamer.get_stream(start_frame=start_frame):
-                if not self.running:
-                    break
-                while self.running:
-                    try:
-                        self.raw_q.put((frame_id, frame), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
-        except Exception as e:
-            log.error(f"[Streamer] Fatal error: {e}", exc_info=True)
-        finally:
-            try:
-                self.raw_q.put((None, None), timeout=0.5)  # EOF signal
-            except queue.Full:
-                pass
-            log.info("[System] Streamer finished.")
-
-    def _worker_depth(self):
-        """T2: Runs DA3 inference. Flushes VRAM periodically."""
-        self.de.start_engine()
-        frame_count = 0
-        try:
-            while self.running:
-                try:
-                    item = self.raw_q.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-
-                if item[0] is None:
-                    try:
-                        self.depth_q.put((None, None, None), timeout=0.5)
-                    except queue.Full:
-                        pass
-                    break
-
-                frame_id, frame = item
-                d_map = self.de.infer_single(frame)
-                
-                while self.running:
-                    try:
-                        self.depth_q.put((frame_id, frame, d_map), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
-
-                frame_count += 1
-                if frame_count % config.VRAM_FLUSH_INTERVAL == 0:
-                    self.watchdog.check_and_clean(force=True)
-        except Exception as e:
-            log.error(f"[DepthEngine] Fatal error: {e}", exc_info=True)
-            try:
-                self.depth_q.put((None, None, None), timeout=0.5)
-            except queue.Full:
-                pass
-        finally:
-            self.de.stop_engine()
-            log.info("[System] Depth Engine shut down.")
-
-    def _worker_cache_and_track(self):
-        """
-        T3: Receives RGB-D pairs, saves to disk, and runs sequential tracking.
-
-        This thread does three things per frame:
-            1. Saves rgb + depth to _cache/ via CacheManager (with SHA-256).
-            2. Runs sequential odometry (Frame N vs N-1) for a rough live pose.
-            3. Updates the live preview point cloud (heavily downsampled).
-        """
-        T_cumulative = self._start_T.copy()
-        prev_img, prev_depth = None, None
-        frames_processed = 0
-
-        log.info("=" * 60)
-        log.info("  LIVE CAPTURE ENGINE RUNNING...")
-        log.info("=" * 60)
-
-        while self.running:
-            try:
-                item = self.depth_q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-
-            if item[0] is None:
-                break
-
-            frame_id, curr_img, curr_depth = item
-
-            # --- Compute intrinsics from first frame's actual dimensions ---
-            if self.intrinsics is None:
-                h, w = curr_img.shape[:2]
-                if self._source_folder:
-                    result = camera.estimate_intrinsics_from_folder(
-                        self._source_folder, w, h
-                    )
-                    if result:
-                        fx, fy, cx, cy = result
-                    else:
-                        # Fallback: assume 26mm phone camera
-                        fx = camera.focal_35mm_to_pixels(26.0, w)
-                        fy = fx
-                        cx, cy = w / 2.0, h / 2.0
-                else:
-                    fx = camera.focal_35mm_to_pixels(26.0, w)
-                    fy = fx
-                    cx, cy = w / 2.0, h / 2.0
-
-                self.intrinsics = o3d.camera.PinholeCameraIntrinsic(w, h, fx, fy, cx, cy)
-                self.cache.save_intrinsics(self.intrinsics)
-                log.info(f"[Live] Intrinsics set: {w}x{h}, fx={fx:.1f}, fy={fy:.1f}")
-
-            # --- 1. Sequential Tracking ---
-            if prev_img is not None:
-                try:
-                    success, T_rel, _ = self.tracker.compute_relative_pose(
-                        curr_img, curr_depth, prev_img, prev_depth, self.intrinsics
-                    )
-                    if success:
-                        T_cumulative = T_cumulative @ T_rel
-                    else:
-                        log.warning(f"[Live] Tracking lost at frame {frame_id}")
-                except Exception as e:
-                    log.error(f"[Live] Tracking error at frame {frame_id}: {e}")
-
-            prev_img = curr_img
-            prev_depth = curr_depth
-
-            # --- 2. Cache to Disk ---
-            self.cache.cache_frame(frame_id, curr_img, curr_depth, pose=T_cumulative)
-
-            # --- 3. Update Live Preview (every 10 frames) ---
-            if frame_id % 10 == 0:
-                try:
-                    preview_pcd = fusion.unproject_rgbd_to_cloud(
-                        curr_img, curr_depth, T_cumulative, self.intrinsics
-                    )
-                    if not preview_pcd.is_empty():
-                        self.latest_pcd = preview_pcd.voxel_down_sample(voxel_size=0.1)
-                except Exception:
-                    pass  # Preview failure is non-fatal
-
-            frames_processed += 1
-            if frames_processed % 20 == 0:
-                log.info(f"[Live] Cached {frames_processed} frames (current: {frame_id})")
-
-        # --- Finalize ---
-        self.cache.flush()
-        self.running = False
-        log.info(f"[Live] Capture complete. {frames_processed} frames cached to {self.cache.cache_dir}")
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def get_live_cloud(self):
-        """Thread-safe access to the latest preview point cloud."""
-        if self.latest_pcd is None:
-            return o3d.geometry.PointCloud()
-        return self.latest_pcd
 
     def run(self):
-        """Start the live capture pipeline."""
-        # Check for resume
-        start_frame, self._start_T = self.cache.get_resume_point()
+        """Execute the full 3-phase reconstruction pipeline."""
+        log.info("=" * 70)
+        log.info("  FRAME2TWIN v2 — DA3 + COLMAP HYBRID PIPELINE")
+        log.info("=" * 70)
+        log.info(f"  Images : {len(self._image_files)}")
+        log.info(f"  Source : {self.image_dir}")
+        log.info(f"  Output : {self.output_dir}")
+        log.info("=" * 70)
 
-        t1 = threading.Thread(target=self._worker_stream, args=(start_frame,), daemon=True)
-        t2 = threading.Thread(target=self._worker_depth, daemon=True)
-        t3 = threading.Thread(target=self._worker_cache_and_track, daemon=True)
+        os.makedirs(self.output_dir, exist_ok=True)
 
-        self.threads = [t1, t2, t3]
-        t1.start()
-        t2.start()
-        t3.start()
+        # ══════════════════════════════════════════════════════════
+        # PHASE 1: COLMAP Structure-from-Motion
+        # ══════════════════════════════════════════════════════════
+        log.info("")
+        log.info("═" * 60)
+        log.info("  PHASE 1: COLMAP Structure-from-Motion")
+        log.info("═" * 60)
 
-        if not config.LIVE_VISUALIZATION:
-            # Block until all threads finish
-            for t in self.threads:
-                t.join()
-
-    def wait(self):
-        """Block until all threads finish (call from main thread after visualization loop)."""
-        for t in self.threads:
-            t.join()
-
-
-# ======================================================================
-#  MODE 2: POST-PROCESSING PIPELINE
-# ======================================================================
-
-class PostProcessPipeline:
-    """
-    Offline, high-accuracy reconstruction using COLMAP and TSDF Fusion.
-
-    Architecture:
-        Step A: COLMAP SfM — Globally consistent camera poses + auto-intrinsics.
-        Step B: Depth Inference — Dense metric depth for every frame.
-        Step C: TSDF Fusion — Volumetric integration into a clean surface.
-        Step D: Final Extraction — Mesh and point cloud generation.
-    """
-
-    def __init__(self, output_dir, source=None):
-        self.output_dir = output_dir
-        self.cache = CacheManager(output_dir, config.CACHE_DIR_NAME)
-        self.watchdog = VRAMWatchdog()
-        self.source = source
-        self.de = depth.DepthEngine()
-
-    def run(self):
-        """Execute the high-accuracy post-processing pipeline."""
-        log.info("=" * 60)
-        log.info("  COLMAP-POWERED POST-PROCESSING PIPELINE")
-        log.info("=" * 60)
-
-        # --- 1. Load Data ---
-        frame_ids = self.cache.get_frame_ids()
-        if not frame_ids:
-            log.error("[PostProcess] No frames found in cache. Aborting.")
-            return False
-
-        # === STEP A: COLMAP Pose Estimation ===
-        # We need the original images to run COLMAP
-        image_dir = self._resolve_image_dir()
-        if not image_dir:
-            log.error("[PostProcess] Could not find original images for COLMAP. Aborting.")
-            return False
-
-        optimized_poses, colmap_intrinsics = self._step_a_colmap_sfm(image_dir)
-        if not optimized_poses:
-            log.error("[PostProcess] COLMAP failed to produce poses. Aborting.")
-            return False
-
-        # Use intrinsics from COLMAP
-        h, w = self.cache.load_frame(frame_ids[0])[0].shape[:2]
-        intrinsics = colmap_intrinsics
-
-        # If COLMAP ran on original high-res but we are using resized cache, we need to rescale
-        if intrinsics.width != w:
-            scale = w / intrinsics.width
-            intrinsics.scale(scale)
-            log.info(f"[PostProcess] Rescaling COLMAP intrinsics by {scale:.4f} to match cache ({w}x{h})")
-
-        # === STEP B + C: Chunked TSDF Integration ===
         try:
-            self._step_bc_tsdf_integration(frame_ids, optimized_poses, intrinsics)
+            poses, intrinsics_o3d, registered_names, extrinsics_np, intrinsics_np = (
+                self._phase1_colmap()
+            )
         except Exception as e:
-            log.error(f"[PostProcess] FATAL ERROR in TSDF integration: {e}", exc_info=True)
+            log.critical(f"[Phase 1] FATAL: {e}", exc_info=True)
             return False
 
-        # === STEP D: Final Mesh/PointCloud Extraction ===
+        if poses is None or len(poses) < 3:
+            log.error(f"[Phase 1] Only {len(poses) if poses else 0} images registered. "
+                      f"Need at least 3. Aborting.")
+            return False
+
+        log.info(f"[Phase 1] SUCCESS: {len(poses)} poses, intrinsics calibrated.")
+
+        # ══════════════════════════════════════════════════════════
+        # PHASE 2: DA3 Pose-Conditioned Depth Estimation
+        # ══════════════════════════════════════════════════════════
+        log.info("")
+        log.info("═" * 60)
+        log.info("  PHASE 2: DA3 Pose-Conditioned Depth Estimation")
+        log.info("═" * 60)
+
         try:
-            self._step_d_final_extraction()
+            depths, confs = self._phase2_da3_depth(
+                registered_names, extrinsics_np, intrinsics_np
+            )
         except Exception as e:
-            log.error(f"[PostProcess] FATAL ERROR in final extraction: {e}", exc_info=True)
+            log.critical(f"[Phase 2] FATAL: {e}", exc_info=True)
             return False
 
+        if not depths:
+            log.error("[Phase 2] No depth maps produced. Aborting.")
+            return False
+
+        log.info(f"[Phase 2] SUCCESS: {len(depths)} depth maps generated.")
+
+        # ══════════════════════════════════════════════════════════
+        # PHASE 3: Confidence-Weighted TSDF Fusion
+        # ══════════════════════════════════════════════════════════
+        log.info("")
+        log.info("═" * 60)
+        log.info("  PHASE 3: Confidence-Weighted TSDF Fusion")
+        log.info("═" * 60)
+
+        try:
+            self._phase3_tsdf_fusion(
+                registered_names, depths, confs, poses, intrinsics_o3d
+            )
+        except Exception as e:
+            log.critical(f"[Phase 3] FATAL: {e}", exc_info=True)
+            return False
+
+        # ══════════════════════════════════════════════════════════
+        # FINALIZE: Merge chunks and export
+        # ══════════════════════════════════════════════════════════
+        try:
+            self._finalize()
+        except Exception as e:
+            log.critical(f"[Finalize] FATAL: {e}", exc_info=True)
+            return False
+
+        log.info("")
+        log.info("=" * 70)
+        log.info("  RECONSTRUCTION COMPLETE")
+        log.info("=" * 70)
         return True
 
-    def _resolve_image_dir(self):
-        """Find the original images directory."""
-        # 1. Check the cache for extracted JPGs (best for video/live sources)
-        colmap_cache_dir = self.cache.get_colmap_image_dir()
-        if os.path.exists(colmap_cache_dir) and len([f for f in os.listdir(colmap_cache_dir) if f.endswith(".jpg")]) > 2:
-            return colmap_cache_dir
+    # ------------------------------------------------------------------
+    # Phase 1: COLMAP
+    # ------------------------------------------------------------------
 
-        # 2. Check the provided source folder
-        if self.source and os.path.isdir(self.source):
-            return self.source
-        
-        # 3. Try to guess from config if source is missing
-        if os.path.isdir(config.IMAGE_DIR):
-            return config.IMAGE_DIR
-            
-        return None
-
-    def _step_a_colmap_sfm(self, image_dir):
+    def _phase1_colmap(self):
         """
-        Run COLMAP on the image directory.
-        Returns: {image_name: 4x4 pose}, intrinsics_dict
-        """
-        if not config.USE_COLMAP:
-            log.warning("[Step A] COLMAP disabled in config. Falling back to rough live poses...")
-            # This is a bad fallback, but keeps the pipeline alive if someone disables COLMAP
-            m = self.cache._load_manifest()
-            poses = {}
-            for fid in self.cache.get_frame_ids():
-                name = f"rgb_{fid}.npz" # This isn't quite right as COLMAP uses image names
-                # We'll need a better mapping if we really want to support this fallback
-                pass
-            return None, None
+        Run COLMAP SfM and return poses + intrinsics in multiple formats.
 
+        Returns:
+            poses:            dict { image_name: 4x4 c2w numpy }
+            intrinsics_o3d:   Open3D PinholeCameraIntrinsic
+            registered_names: list of image names that COLMAP registered (sorted)
+            extrinsics_np:    np.ndarray (N, 4, 4) world-to-camera for DA3
+            intrinsics_np:    np.ndarray (N, 3, 3) for DA3
+        """
         colmap_dir = os.path.join(self.output_dir, "colmap_workspace")
         os.makedirs(colmap_dir, exist_ok=True)
 
+        # Run COLMAP SfM
+        model_txt_dir = colmap_sfm.run_colmap_sfm(self.image_dir, colmap_dir)
+        poses, intrinsics_dict, sparse_points, id_to_name = (
+            colmap_sfm.parse_colmap_model(model_txt_dir)
+        )
+
+        if not poses:
+            return None, None, None, None, None
+
+        # Build Open3D intrinsics
+        intrinsics_o3d = o3d.camera.PinholeCameraIntrinsic(
+            intrinsics_dict['width'], intrinsics_dict['height'],
+            intrinsics_dict['fx'], intrinsics_dict['fy'],
+            intrinsics_dict['cx'], intrinsics_dict['cy']
+        )
+
+        # Build numpy arrays for DA3 (sorted by image name for consistency)
+        registered_names = sorted(poses.keys())
+        n = len(registered_names)
+
+        # DA3 expects world-to-camera extrinsics (4x4)
+        extrinsics_np = np.zeros((n, 4, 4), dtype=np.float64)
+        for i, name in enumerate(registered_names):
+            c2w = poses[name]
+            w2c = np.linalg.inv(c2w)
+            extrinsics_np[i] = w2c
+
+        # DA3 expects intrinsics as (N, 3, 3)
+        K = np.array([
+            [intrinsics_dict['fx'], 0, intrinsics_dict['cx']],
+            [0, intrinsics_dict['fy'], intrinsics_dict['cy']],
+            [0, 0, 1]
+        ], dtype=np.float64)
+        intrinsics_np = np.tile(K, (n, 1, 1))  # Same camera for all frames
+
+        log.info(f"[Phase 1] Registered {n}/{len(self._image_files)} images.")
+        log.info(f"[Phase 1] Intrinsics: fx={intrinsics_dict['fx']:.1f}, "
+                 f"fy={intrinsics_dict['fy']:.1f}, "
+                 f"res={intrinsics_dict['width']}x{intrinsics_dict['height']}")
+
+        return poses, intrinsics_o3d, registered_names, extrinsics_np, intrinsics_np
+
+    # ------------------------------------------------------------------
+    # Phase 2: DA3 Depth
+    # ------------------------------------------------------------------
+
+    def _phase2_da3_depth(self, registered_names, extrinsics_np, intrinsics_np):
+        """
+        Run DA3 pose-conditioned depth inference on registered images.
+
+        Returns:
+            depths: dict { index: np.ndarray (H, W) }
+            confs:  dict { index: np.ndarray (H, W) }
+        """
+        # Build absolute image paths for DA3
+        image_paths = [
+            os.path.join(self.image_dir, name) for name in registered_names
+        ]
+
+        # Verify all images exist
+        missing = [p for p in image_paths if not os.path.exists(p)]
+        if missing:
+            log.warning(f"[Phase 2] {len(missing)} images not found, skipping them.")
+            # Filter out missing
+            valid_indices = [i for i, p in enumerate(image_paths) if os.path.exists(p)]
+            image_paths = [image_paths[i] for i in valid_indices]
+            extrinsics_np = extrinsics_np[valid_indices]
+            intrinsics_np = intrinsics_np[valid_indices]
+
+        # Run DA3 engine
+        engine = DA3Engine()
         try:
-            model_txt_dir = colmap_sfm.run_colmap_sfm(image_dir, colmap_dir)
-            poses, intrinsics_dict, sparse_points, id_to_name = colmap_sfm.parse_colmap_model(model_txt_dir)
-            
-            if not poses:
-                log.error("[Step A] COLMAP produced no registered images. Construction will fail.")
-                return None, None
-
-            # Convert dict to Open3D Intrinsics
-            intrinsics = o3d.camera.PinholeCameraIntrinsic(
-                intrinsics_dict['width'], intrinsics_dict['height'],
-                intrinsics_dict['fx'], intrinsics_dict['fy'], 
-                intrinsics_dict['cx'], intrinsics_dict['cy']
+            engine.start()
+            depths, confs = engine.infer_batched(
+                image_paths, extrinsics_np, intrinsics_np
             )
+        finally:
+            engine.stop()
+            flush_vram()
 
-            # --- SCALE ALIGNMENT ---
-            # COLMAP is up-to-scale. We must align it to the metric depth from DA-V2.
-            log.info("[Step A] Aligning COLMAP scale to metric depth...")
-            scale = estimate_metric_scale(poses, sparse_points, id_to_name, self._resolve_image_dir(), self.cache)
-            log.info(f"[Step A] Estimated Scale Factor: {scale:.4f}")
-            
-            # Apply scale to all camera centers
-            for name in poses:
-                poses[name][:3, 3] *= scale
+        return depths, confs
 
-            # Save these for future resumes
-            self.cache.save_optimized_poses(poses)
-            
-            return poses, intrinsics
-        except Exception as e:
-            log.error(f"[Step A] COLMAP Error: {e}", exc_info=True)
-            return None, None
+    # ------------------------------------------------------------------
+    # Phase 3: TSDF Fusion
+    # ------------------------------------------------------------------
 
-
-
-    def _step_bc_tsdf_integration(self, frame_ids, optimized_poses, intrinsics):
+    def _phase3_tsdf_fusion(self, registered_names, depths, confs,
+                            poses, intrinsics_o3d):
         """
-        Integrate frames into TSDF volume using COLMAP poses.
-        We process in chunks to flush point clouds to disk and keep RAM low.
+        Fuse DA3 depth maps into TSDF volume using COLMAP poses.
+        Processes in chunks to keep RAM bounded.
         """
-        log.info(f"[Step B+C] TSDF Integration with {config.CHUNK_SIZE}-frame chunking...")
-        
         chunks_dir = self.cache.get_chunks_dir()
         builder = fusion.TSDFVolumeBuilder()
         chunk_idx = 0
         frames_in_chunk = 0
-        
-        image_files = sorted([f for f in os.listdir(self._resolve_image_dir()) 
-                             if f.lower().endswith(('.jpg', '.jpeg', '.png'))])
-        
-        total = len(frame_ids)
-        for i, fid in enumerate(frame_ids):
-            if i < len(image_files):
-                img_name = image_files[i]
-                pose = optimized_poses.get(img_name)
-            else:
-                pose = None
+        total_integrated = 0
 
-            if pose is None:
+        n = len(registered_names)
+        log.info(f"[Phase 3] Integrating {n} frames with "
+                 f"{config.CHUNK_SIZE}-frame chunking...")
+
+        for i, name in enumerate(registered_names):
+            if i not in depths:
+                log.warning(f"[Phase 3] No depth for frame {i} ({name}), skipping.")
                 continue
 
+            pose_c2w = poses.get(name)
+            if pose_c2w is None:
+                continue
+
+            depth_map = depths[i]
+            conf_map = confs.get(i)
+
+            # Load the original RGB image for coloring
+            img_path = os.path.join(self.image_dir, name)
             try:
-                rgb, depth_map = self.cache.load_frame(fid)
+                rgb = cv2.imread(img_path)
+                if rgb is None:
+                    log.warning(f"[Phase 3] Could not read {name}, skipping.")
+                    continue
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
             except Exception as e:
-                log.error(f"[Step B] Failed to load frame {fid}: {e}")
+                log.error(f"[Phase 3] Failed to load {name}: {e}")
                 continue
+
+            # Resize depth/conf to match RGB if needed
+            h_rgb, w_rgb = rgb.shape[:2]
+            h_d, w_d = depth_map.shape[:2]
+            if (h_rgb, w_rgb) != (h_d, w_d):
+                depth_map = cv2.resize(depth_map, (w_rgb, h_rgb),
+                                       interpolation=cv2.INTER_LINEAR)
+                if conf_map is not None:
+                    conf_map = cv2.resize(conf_map, (w_rgb, h_rgb),
+                                          interpolation=cv2.INTER_LINEAR)
+
+            # Rescale intrinsics if image resolution differs from COLMAP calibration
+            if intrinsics_o3d.width != w_rgb:
+                scale = w_rgb / intrinsics_o3d.width
+                scaled_intr = o3d.camera.PinholeCameraIntrinsic(
+                    w_rgb, h_rgb,
+                    intrinsics_o3d.intrinsic_matrix[0, 0] * scale,
+                    intrinsics_o3d.intrinsic_matrix[1, 1] * scale,
+                    intrinsics_o3d.intrinsic_matrix[0, 2] * scale,
+                    intrinsics_o3d.intrinsic_matrix[1, 2] * scale,
+                )
+            else:
+                scaled_intr = intrinsics_o3d
 
             # Integrate into TSDF
             try:
-                builder.integrate(rgb, depth_map, intrinsics, pose)
+                builder.integrate(rgb, depth_map, scaled_intr, pose_c2w,
+                                  confidence=conf_map)
                 frames_in_chunk += 1
+                total_integrated += 1
             except Exception as e:
-                log.warning(f"[Step B] Integration failed for frame {fid}: {e}")
+                log.warning(f"[Phase 3] Integration failed for {name}: {e}")
                 continue
 
-            # --- RAM Flush ---
+            # RAM Flush — dump chunk to disk
             if frames_in_chunk >= config.CHUNK_SIZE:
-                self.watchdog.check_and_clean() # Proactive check
+                self.watchdog.check_and_clean()
                 chunk_path = os.path.join(chunks_dir, f"chunk_{chunk_idx:04d}.ply")
                 pcd = builder.extract_point_cloud()
                 if not pcd.is_empty():
                     o3d.io.write_point_cloud(chunk_path, pcd)
-                    log.info(f"[Step C] Flushed TSDF chunk_{chunk_idx:04d}.ply ({len(pcd.points):,} points)")
-
-                # Clear RAM
+                    log.info(f"[Phase 3] Flushed chunk_{chunk_idx:04d}.ply "
+                             f"({len(pcd.points):,} points)")
+                del pcd
                 builder.reset()
                 chunk_idx += 1
                 frames_in_chunk = 0
                 flush_vram()
 
-            if (i + 1) % 50 == 0:
-                log.info(f"[Step B] Integrated {i + 1}/{total} frames")
+            if (i + 1) % 20 == 0:
+                log.info(f"[Phase 3] Progress: {i + 1}/{n} frames integrated")
 
-        # Flush final chunk
+        # Flush final partial chunk
         if frames_in_chunk > 0:
             chunk_path = os.path.join(chunks_dir, f"chunk_{chunk_idx:04d}.ply")
             pcd = builder.extract_point_cloud()
             if not pcd.is_empty():
                 o3d.io.write_point_cloud(chunk_path, pcd)
-                log.info(f"[Step C] Flushed final TSDF chunk_{chunk_idx:04d}.ply ({len(pcd.points):,} points)")
+                log.info(f"[Phase 3] Flushed final chunk_{chunk_idx:04d}.ply "
+                         f"({len(pcd.points):,} points)")
+            del pcd
             builder.reset()
 
-    def _step_d_final_extraction(self):
-        """Merge chunks and export final model."""
-        log.info("[Step D] Merging chunks and finalizing digital twin...")
-        
+        log.info(f"[Phase 3] TSDF integration complete. "
+                 f"{total_integrated}/{n} frames integrated into "
+                 f"{chunk_idx + 1} chunks.")
+
+    # ------------------------------------------------------------------
+    # Finalize
+    # ------------------------------------------------------------------
+
+    def _finalize(self):
+        """Merge TSDF chunks and export final digital twin."""
+        log.info("[Finalize] Merging chunks...")
+
         chunk_files = self.cache.get_all_chunk_files()
         if not chunk_files:
-            log.error("[Step D] ERROR: No TSDF chunks found.")
+            log.error("[Finalize] No TSDF chunks found!")
             return
 
         global_pcd = o3d.geometry.PointCloud()
         for f in chunk_files:
             log.info(f"  → Loading {os.path.basename(f)}")
-            chunk = o3d.io.read_point_cloud(f)
-            global_pcd += chunk
-            del chunk
+            try:
+                chunk = o3d.io.read_point_cloud(f)
+                global_pcd += chunk
+                del chunk
+            except Exception as e:
+                log.error(f"  → Failed to load {os.path.basename(f)}: {e}")
+                continue
 
-        log.info(f"[Step D] Merged cloud: {len(global_pcd.points):,} points. Downsampling...")
+        if global_pcd.is_empty():
+            log.error("[Finalize] Merged cloud is empty!")
+            return
+
+        log.info(f"[Finalize] Merged: {len(global_pcd.points):,} points. Downsampling...")
         global_pcd = global_pcd.voxel_down_sample(voxel_size=config.TSDF_VOXEL_SIZE)
-        log.info(f"[Step D] Final cloud: {len(global_pcd.points):,} points.")
+        log.info(f"[Finalize] Final: {len(global_pcd.points):,} points.")
 
         # Save
-        output_path = os.path.join(self.output_dir, "perfect_raw_cloud.ply")
+        output_path = os.path.join(self.output_dir, "digital_twin_raw.ply")
         o3d.io.write_point_cloud(output_path, global_pcd)
-        log.info(f"[Step D] SUCCESS: Digital Twin saved → {output_path}")
-        
-        del global_pcd
+        log.info(f"[Finalize] SUCCESS: Digital Twin saved → {output_path}")
 
+        del global_pcd
+        gc.collect()

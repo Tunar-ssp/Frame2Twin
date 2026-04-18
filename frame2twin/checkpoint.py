@@ -5,8 +5,9 @@ import logging
 import tempfile
 import time
 import numpy as np
-
-logger = logging.getLogger("Frame2Twin")
+import cv2
+from . import config
+from .logger import log
 
 
 def _sha256_file(filepath):
@@ -108,10 +109,10 @@ class CacheManager:
                     self._manifest = json.load(f)
                 v = self._manifest.get("version", 1)
                 if v != self.MANIFEST_VERSION:
-                    print(f"[Cache] Warning: Manifest version mismatch (got {v}, expected {self.MANIFEST_VERSION}). Starting fresh.")
+                    log.warning(f"[Cache] Manifest version mismatch (got {v}, expected {self.MANIFEST_VERSION}). Starting fresh.")
                     self._manifest = self._new_manifest()
             except (json.JSONDecodeError, KeyError) as e:
-                print(f"[Cache] Corrupt manifest detected ({e}). Starting fresh.")
+                log.error(f"[Cache] Corrupt manifest detected ({e}). Starting fresh.")
                 self._manifest = self._new_manifest()
         else:
             self._manifest = self._new_manifest()
@@ -182,6 +183,17 @@ class CacheManager:
         rgb_hash = _sha256_file(rgb_path)
         depth_hash = _sha256_file(depth_path)
 
+        # Optional: Save as JPG for COLMAP SfM
+        if config.USE_COLMAP:
+            colmap_dir = self.get_colmap_image_dir()
+            # COLMAP expects filename to be unique and consistent
+            # We use padded frame ID to ensure sorted order works
+            jpg_name = f"frame_{frame_id:06d}.jpg"
+            jpg_path = os.path.join(colmap_dir, jpg_name)
+            
+            # Save as high-quality JPG (BGR for OpenCV)
+            cv2.imwrite(jpg_path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+
         # Update manifest
         m = self._load_manifest()
         m["frames"][fid] = {
@@ -205,7 +217,7 @@ class CacheManager:
         m = self._load_manifest()
         m["status"] = "live_complete"
         self._save_manifest()
-        print(f"[Cache] Manifest finalized. {m['total_frames']} frames cached.")
+        log.info(f"[Cache] Manifest finalized. {m['total_frames']} frames cached.")
 
     # ------------------------------------------------------------------
     # Resume Support (Live Mode)
@@ -228,7 +240,7 @@ class CacheManager:
 
         # Resume from the NEXT frame
         resume_frame = last + 1
-        print(f"[Cache] Resuming from frame {resume_frame} (last cached: {last})")
+        log.info(f"[Cache] Resuming from frame {resume_frame} (last cached: {last})")
         return resume_frame, T
 
     # ------------------------------------------------------------------
@@ -236,7 +248,11 @@ class CacheManager:
     # ------------------------------------------------------------------
 
     def load_frame(self, frame_id):
-        """Load a cached RGB + depth pair. Returns (rgb, depth) numpy arrays."""
+        """
+        Load a cached RGB + depth pair with integrity checks.
+        Returns (rgb, depth) numpy arrays.
+        Raises ValueError if the frame is corrupted.
+        """
         fid = str(frame_id)
         m = self._load_manifest()
         entry = m["frames"].get(fid)
@@ -247,8 +263,27 @@ class CacheManager:
         rgb_path = os.path.join(self.cache_dir, f"rgb_{frame_id}.npz")
         depth_path = os.path.join(self.cache_dir, f"depth_{frame_id}.npz")
 
-        rgb = np.load(rgb_path)["data"]
-        depth = np.load(depth_path)["data"]
+        if not os.path.exists(rgb_path) or not os.path.exists(depth_path):
+            raise FileNotFoundError(f"Frame {frame_id} files missing from disk.")
+
+        try:
+            rgb = np.load(rgb_path)["data"]
+        except Exception as e:
+            raise ValueError(f"Frame {frame_id} RGB file is corrupted: {e}")
+
+        try:
+            depth = np.load(depth_path)["data"]
+        except Exception as e:
+            raise ValueError(f"Frame {frame_id} depth file is corrupted: {e}")
+
+        # --- Integrity checks ---
+        if rgb.ndim < 2 or rgb.size == 0:
+            raise ValueError(f"Frame {frame_id} RGB has invalid shape: {rgb.shape}")
+        if depth.ndim != 2 or depth.size == 0:
+            raise ValueError(f"Frame {frame_id} depth has invalid shape: {depth.shape}")
+        if np.all(np.isnan(depth)):
+            raise ValueError(f"Frame {frame_id} depth is entirely NaN.")
+
         return rgb, depth
 
     def get_live_pose(self, frame_id):
@@ -284,7 +319,7 @@ class CacheManager:
         corrupted = []
         missing = []
 
-        print(f"[Cache] Verifying integrity of {len(frames)} cached frames...")
+        log.info(f"[Cache] Verifying integrity of {len(frames)} cached frames...")
 
         for fid, entry in frames.items():
             # Generate paths natively to avoid path traversal
@@ -306,10 +341,10 @@ class CacheManager:
                 else:
                     valid += 1
             except Exception as e:
-                print(f"[Cache] Error verifying frame {fid}: {e}")
+                log.error(f"[Cache] Error verifying frame {fid}: {e}")
                 corrupted.append(int(fid))
 
-        print(f"[Cache] Verification complete: {valid} valid, {len(corrupted)} corrupted, {len(missing)} missing")
+        log.info(f"[Cache] Verification complete: {valid} valid, {len(corrupted)} corrupted, {len(missing)} missing")
         return valid, sorted(corrupted), sorted(missing)
 
     # ------------------------------------------------------------------
@@ -324,7 +359,7 @@ class CacheManager:
         path = os.path.join(self.cache_dir, "optimized_poses.json")
         serializable = {str(k): v.tolist() for k, v in poses_dict.items()}
         _atomic_json_write(path, serializable)
-        print(f"[Cache] Saved {len(poses_dict)} optimized poses.")
+        log.info(f"[Cache] Saved {len(poses_dict)} optimized poses.")
 
     def load_optimized_poses(self):
         """Load PGO-optimized poses. Returns dict { frame_id (int): 4x4 numpy array }."""
@@ -352,3 +387,9 @@ class CacheManager:
             if f.startswith("chunk_") and f.endswith(".ply"):
                 chunks.append(os.path.join(d, f))
         return sorted(chunks)
+
+    def get_colmap_image_dir(self):
+        """Directory for JPG copies of frames for COLMAP."""
+        d = os.path.join(self.cache_dir, "colmap_images")
+        os.makedirs(d, exist_ok=True)
+        return d

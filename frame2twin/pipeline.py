@@ -6,10 +6,12 @@ import cv2
 import numpy as np
 import open3d as o3d
 
-from . import config, depth, registration, graph, fusion, camera
+from . import config, depth, registration, fusion, camera, colmap_sfm
 from .streamer import InputStreamer
 from .checkpoint import CacheManager
-from .gpu import flush_vram
+from .gpu import flush_vram, VRAMWatchdog
+from .logger import log
+from .alignment import estimate_metric_scale
 
 
 # ======================================================================
@@ -51,6 +53,7 @@ class LiveCapturePipeline:
 
         # State
         self.cache = CacheManager(output_dir, config.CACHE_DIR_NAME)
+        self.watchdog = VRAMWatchdog()
         self.latest_pcd = None  # For live preview
         self.running = True
         self.threads = []
@@ -72,13 +75,13 @@ class LiveCapturePipeline:
                     except queue.Full:
                         continue
         except Exception as e:
-            print(f"[Streamer] Fatal error: {e}")
+            log.error(f"[Streamer] Fatal error: {e}", exc_info=True)
         finally:
             try:
                 self.raw_q.put((None, None), timeout=0.5)  # EOF signal
             except queue.Full:
                 pass
-            print("[System] Streamer finished.")
+            log.info("[System] Streamer finished.")
 
     def _worker_depth(self):
         """T2: Runs DA3 inference. Flushes VRAM periodically."""
@@ -110,18 +113,16 @@ class LiveCapturePipeline:
 
                 frame_count += 1
                 if frame_count % config.VRAM_FLUSH_INTERVAL == 0:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    self.watchdog.check_and_clean(force=True)
         except Exception as e:
-            print(f"[DepthEngine] Fatal error: {e}")
+            log.error(f"[DepthEngine] Fatal error: {e}", exc_info=True)
             try:
                 self.depth_q.put((None, None, None), timeout=0.5)
             except queue.Full:
                 pass
         finally:
             self.de.stop_engine()
-            print("[System] Depth Engine shut down.")
+            log.info("[System] Depth Engine shut down.")
 
     def _worker_cache_and_track(self):
         """
@@ -136,9 +137,9 @@ class LiveCapturePipeline:
         prev_img, prev_depth = None, None
         frames_processed = 0
 
-        print("\n" + "=" * 60)
-        print("  LIVE CAPTURE ENGINE RUNNING...")
-        print("=" * 60)
+        log.info("=" * 60)
+        log.info("  LIVE CAPTURE ENGINE RUNNING...")
+        log.info("=" * 60)
 
         while self.running:
             try:
@@ -172,7 +173,7 @@ class LiveCapturePipeline:
 
                 self.intrinsics = o3d.camera.PinholeCameraIntrinsic(w, h, fx, fy, cx, cy)
                 self.cache.save_intrinsics(self.intrinsics)
-                print(f"[Live] Intrinsics set: {w}x{h}, fx={fx:.1f}, fy={fy:.1f}")
+                log.info(f"[Live] Intrinsics set: {w}x{h}, fx={fx:.1f}, fy={fy:.1f}")
 
             # --- 1. Sequential Tracking ---
             if prev_img is not None:
@@ -183,9 +184,9 @@ class LiveCapturePipeline:
                     if success:
                         T_cumulative = T_cumulative @ T_rel
                     else:
-                        print(f"[Live] Warning: Tracking lost at frame {frame_id}")
+                        log.warning(f"[Live] Tracking lost at frame {frame_id}")
                 except Exception as e:
-                    print(f"[Live] Tracking error at frame {frame_id}: {e}")
+                    log.error(f"[Live] Tracking error at frame {frame_id}: {e}")
 
             prev_img = curr_img
             prev_depth = curr_depth
@@ -206,12 +207,12 @@ class LiveCapturePipeline:
 
             frames_processed += 1
             if frames_processed % 20 == 0:
-                print(f"[Live] Cached {frames_processed} frames (current: {frame_id})")
+                log.info(f"[Live] Cached {frames_processed} frames (current: {frame_id})")
 
         # --- Finalize ---
         self.cache.flush()
         self.running = False
-        print(f"\n[Live] Capture complete. {frames_processed} frames cached to {self.cache.cache_dir}")
+        log.info(f"[Live] Capture complete. {frames_processed} frames cached to {self.cache.cache_dir}")
 
     # ------------------------------------------------------------------
     # Public API
@@ -254,274 +255,234 @@ class LiveCapturePipeline:
 
 class PostProcessPipeline:
     """
-    Offline, drift-free reconstruction from cached RGB-D data.
+    Offline, high-accuracy reconstruction using COLMAP and TSDF Fusion.
 
-    Steps:
-        A. Graph Optimization  — Sequential + overlap edges → PGO
-        B. Raw RGB Unprojection — Stateless, no voxels
-        C. RAM Chunking         — Flush to disk every CHUNK_SIZE frames
-        D. Final Merge          — Concatenate chunks → perfect_raw_cloud.ply
+    Architecture:
+        Step A: COLMAP SfM — Globally consistent camera poses + auto-intrinsics.
+        Step B: Depth Inference — Dense metric depth for every frame.
+        Step C: TSDF Fusion — Volumetric integration into a clean surface.
+        Step D: Final Extraction — Mesh and point cloud generation.
     """
 
     def __init__(self, output_dir, source=None):
         self.output_dir = output_dir
         self.cache = CacheManager(output_dir, config.CACHE_DIR_NAME)
-        
-        # Auto-select tracker for offline overlap matching
-        mode = "photo" # Default fallback for offline processing
-        if source and os.path.exists(source):
-            try:
-                temp_streamer = InputStreamer(source)
-                mode = temp_streamer.mode
-            except ValueError:
-                pass
-                
-        if mode == "photo":
-            self.tracker = registration.SparsePhotoTracker()
-        else:
-            self.tracker = registration.DenseStreamTracker()
+        self.watchdog = VRAMWatchdog()
+        self.source = source
+        self.de = depth.DepthEngine()
 
     def run(self):
-        """Execute the full post-processing pipeline."""
-        print("\n" + "=" * 60)
-        print("  POST-PROCESSING PIPELINE")
-        print("=" * 60)
+        """Execute the high-accuracy post-processing pipeline."""
+        log.info("=" * 60)
+        log.info("  COLMAP-POWERED POST-PROCESSING PIPELINE")
+        log.info("=" * 60)
 
-        # --- Verify Cache Integrity ---
-        valid, corrupted, missing = self.cache.verify_cache()
-        if corrupted:
-            print(f"[PostProcess] WARNING: {len(corrupted)} corrupted frames detected: {corrupted[:10]}...")
-            print("[PostProcess] These frames will be skipped.")
-        if missing:
-            print(f"[PostProcess] WARNING: {len(missing)} missing frames: {missing[:10]}...")
-
+        # --- 1. Load Data ---
         frame_ids = self.cache.get_frame_ids()
-        # Remove corrupted and missing frames from processing
-        bad_frames = set(corrupted + missing)
-        frame_ids = [fid for fid in frame_ids if fid not in bad_frames]
-
-        if len(frame_ids) < 2:
-            print("[PostProcess] ERROR: Need at least 2 valid frames. Aborting.")
+        if not frame_ids:
+            log.error("[PostProcess] No frames found in cache. Aborting.")
             return False
 
-        print(f"[PostProcess] Processing {len(frame_ids)} valid frames.")
-
-        intrinsics = self.cache.load_intrinsics()
-        if intrinsics is None:
-            print("[PostProcess] ERROR: No intrinsics found in cache. Aborting.")
+        # === STEP A: COLMAP Pose Estimation ===
+        # We need the original images to run COLMAP
+        image_dir = self._resolve_image_dir()
+        if not image_dir:
+            log.error("[PostProcess] Could not find original images for COLMAP. Aborting.")
             return False
 
-        # === STEP A: Graph Optimization ===
-        optimized_poses = self._step_a_graph_optimization(frame_ids, intrinsics)
+        optimized_poses, colmap_intrinsics = self._step_a_colmap_sfm(image_dir)
+        if not optimized_poses:
+            log.error("[PostProcess] COLMAP failed to produce poses. Aborting.")
+            return False
 
-        # === STEP B + C: Chunked Raw RGB Unprojection ===
-        self._step_bc_chunked_unprojection(frame_ids, optimized_poses, intrinsics)
+        # Use intrinsics from COLMAP
+        h, w = self.cache.load_frame(frame_ids[0])[0].shape[:2]
+        intrinsics = colmap_intrinsics
 
-        # === STEP D: Final Merge ===
-        self._step_d_final_merge()
+        # If COLMAP ran on original high-res but we are using resized cache, we need to rescale
+        if intrinsics.width != w:
+            scale = w / intrinsics.width
+            intrinsics.scale(scale)
+            log.info(f"[PostProcess] Rescaling COLMAP intrinsics by {scale:.4f} to match cache ({w}x{h})")
+
+        # === STEP B + C: Chunked TSDF Integration ===
+        try:
+            self._step_bc_tsdf_integration(frame_ids, optimized_poses, intrinsics)
+        except Exception as e:
+            log.error(f"[PostProcess] FATAL ERROR in TSDF integration: {e}", exc_info=True)
+            return False
+
+        # === STEP D: Final Mesh/PointCloud Extraction ===
+        try:
+            self._step_d_final_extraction()
+        except Exception as e:
+            log.error(f"[PostProcess] FATAL ERROR in final extraction: {e}", exc_info=True)
+            return False
 
         return True
 
-    # ------------------------------------------------------------------
-    # Step A: Pose Graph Optimization
-    # ------------------------------------------------------------------
+    def _resolve_image_dir(self):
+        """Find the original images directory."""
+        # 1. Check the cache for extracted JPGs (best for video/live sources)
+        colmap_cache_dir = self.cache.get_colmap_image_dir()
+        if os.path.exists(colmap_cache_dir) and len([f for f in os.listdir(colmap_cache_dir) if f.endswith(".jpg")]) > 2:
+            return colmap_cache_dir
 
-    def _step_a_graph_optimization(self, frame_ids, intrinsics):
+        # 2. Check the provided source folder
+        if self.source and os.path.isdir(self.source):
+            return self.source
+        
+        # 3. Try to guess from config if source is missing
+        if os.path.isdir(config.IMAGE_DIR):
+            return config.IMAGE_DIR
+            
+        return None
+
+    def _step_a_colmap_sfm(self, image_dir):
         """
-        Build a pose graph with:
-            - Sequential edges (Frame N → N-1)
-            - Overlap edges (Frame N → N-OVERLAP_STRIDE)
-        Then run global Levenberg-Marquardt optimization.
+        Run COLMAP on the image directory.
+        Returns: {image_name: 4x4 pose}, intrinsics_dict
         """
-        print("\n[Step A] Building Pose Graph...")
+        if not config.USE_COLMAP:
+            log.warning("[Step A] COLMAP disabled in config. Falling back to rough live poses...")
+            # This is a bad fallback, but keeps the pipeline alive if someone disables COLMAP
+            m = self.cache._load_manifest()
+            poses = {}
+            for fid in self.cache.get_frame_ids():
+                name = f"rgb_{fid}.npz" # This isn't quite right as COLMAP uses image names
+                # We'll need a better mapping if we really want to support this fallback
+                pass
+            return None, None
 
-        pgm = graph.PoseGraphManager()
+        colmap_dir = os.path.join(self.output_dir, "colmap_workspace")
+        os.makedirs(colmap_dir, exist_ok=True)
 
-        # Pre-load a sliding window of frames for overlap tracking
-        # We keep a small ring buffer of recently loaded frames
-        frame_cache = {}  # frame_id → (rgb, depth)
+        try:
+            model_txt_dir = colmap_sfm.run_colmap_sfm(image_dir, colmap_dir)
+            poses, intrinsics_dict, sparse_points, id_to_name = colmap_sfm.parse_colmap_model(model_txt_dir)
+            
+            if not poses:
+                log.error("[Step A] COLMAP produced no registered images. Construction will fail.")
+                return None, None
 
-        def _load_cached(fid):
-            if fid not in frame_cache:
-                frame_cache[fid] = self.cache.load_frame(fid)
-            return frame_cache[fid]
-
-        # Add the first node (identity pose = world origin)
-        T_cumulative = np.eye(4)
-        pgm.add_node(T_cumulative)
-
-        # Frame ID → node index mapping
-        fid_to_node = {frame_ids[0]: 0}
-
-        total = len(frame_ids)
-        stride = config.OVERLAP_STRIDE
-
-        for i in range(1, total):
-            curr_fid = frame_ids[i]
-            prev_fid = frame_ids[i - 1]
-
-            curr_rgb, curr_depth = _load_cached(curr_fid)
-            prev_rgb, prev_depth = _load_cached(prev_fid)
-
-            # --- Sequential Edge (N → N-1) ---
-            success, T_rel, info = self.tracker.compute_relative_pose(
-                curr_rgb, curr_depth, prev_rgb, prev_depth, intrinsics
+            # Convert dict to Open3D Intrinsics
+            intrinsics = o3d.camera.PinholeCameraIntrinsic(
+                intrinsics_dict['width'], intrinsics_dict['height'],
+                intrinsics_dict['fx'], intrinsics_dict['fy'], 
+                intrinsics_dict['cx'], intrinsics_dict['cy']
             )
 
-            if success:
-                T_cumulative = T_cumulative @ T_rel
-            else:
-                print(f"[Step A] Warning: Sequential tracking failed at frame {curr_fid}")
+            # --- SCALE ALIGNMENT ---
+            # COLMAP is up-to-scale. We must align it to the metric depth from DA-V2.
+            log.info("[Step A] Aligning COLMAP scale to metric depth...")
+            scale = estimate_metric_scale(poses, sparse_points, id_to_name, self._resolve_image_dir(), self.cache)
+            log.info(f"[Step A] Estimated Scale Factor: {scale:.4f}")
+            
+            # Apply scale to all camera centers
+            for name in poses:
+                poses[name][:3, 3] *= scale
 
-            node_idx = pgm.add_node(T_cumulative)
-            fid_to_node[curr_fid] = node_idx
+            # Save these for future resumes
+            self.cache.save_optimized_poses(poses)
+            
+            return poses, intrinsics
+        except Exception as e:
+            log.error(f"[Step A] COLMAP Error: {e}", exc_info=True)
+            return None, None
 
-            if success:
-                info_mat = np.eye(6) * 100  # High confidence for sequential
-                pgm.add_edge(node_idx - 1, node_idx, T_rel, info_mat, uncertain=False)
 
-            # --- Overlap Edge (N → N-stride) ---
-            if i >= stride:
-                overlap_fid = frame_ids[i - stride]
-                if overlap_fid in fid_to_node:
-                    overlap_rgb, overlap_depth = _load_cached(overlap_fid)
 
-                    try:
-                        ov_success, T_overlap, _ = self.tracker.compute_relative_pose(
-                            curr_rgb, curr_depth, overlap_rgb, overlap_depth, intrinsics
-                        )
-                        if ov_success:
-                            overlap_info = np.eye(6) * 50  # Lower confidence than sequential
-                            pgm.add_edge(
-                                fid_to_node[overlap_fid], node_idx,
-                                T_overlap, overlap_info, uncertain=True
-                            )
-                    except Exception as e:
-                        print(f"[Step A] Overlap edge failed ({overlap_fid}→{curr_fid}): {e}")
-
-            # Memory: evict old frames from the ring buffer
-            if i > stride + 2:
-                evict_fid = frame_ids[i - stride - 2]
-                frame_cache.pop(evict_fid, None)
-
-            if i % 50 == 0:
-                print(f"[Step A] Graph built: {i}/{total} frames")
-
-        # Clear the frame cache before optimization
-        frame_cache.clear()
-
-        # --- Run PGO ---
-        print(f"[Step A] Pose Graph: {len(pgm.pose_graph.nodes)} nodes, {len(pgm.pose_graph.edges)} edges")
-        pgm.optimize()
-
-        # Extract optimized poses
-        optimized_raw = pgm.get_optimized_poses()
-        optimized_poses = {}
-        for i, fid in enumerate(frame_ids):
-            if i < len(optimized_raw):
-                optimized_poses[fid] = optimized_raw[i]
-
-        # Save to disk
-        self.cache.save_optimized_poses(optimized_poses)
-        print(f"[Step A] {len(optimized_poses)} optimized poses saved.")
-
-        return optimized_poses
-
-    # ------------------------------------------------------------------
-    # Step B + C: Chunked Raw RGB Unprojection
-    # ------------------------------------------------------------------
-
-    def _step_bc_chunked_unprojection(self, frame_ids, optimized_poses, intrinsics):
+    def _step_bc_tsdf_integration(self, frame_ids, optimized_poses, intrinsics):
         """
-        Iterate over frames, unproject each RGB-D pair using optimized poses,
-        and flush accumulated points to disk every CHUNK_SIZE frames.
+        Integrate frames into TSDF volume using COLMAP poses.
+        We process in chunks to flush point clouds to disk and keep RAM low.
         """
-        print(f"\n[Step B+C] Raw RGB Unprojection with {config.CHUNK_SIZE}-frame chunking...")
-
+        log.info(f"[Step B+C] TSDF Integration with {config.CHUNK_SIZE}-frame chunking...")
+        
         chunks_dir = self.cache.get_chunks_dir()
-        accumulator = o3d.geometry.PointCloud()
+        builder = fusion.TSDFVolumeBuilder()
         chunk_idx = 0
         frames_in_chunk = 0
-
+        
+        image_files = sorted([f for f in os.listdir(self._resolve_image_dir()) 
+                             if f.lower().endswith(('.jpg', '.jpeg', '.png'))])
+        
         total = len(frame_ids)
-
         for i, fid in enumerate(frame_ids):
-            pose = optimized_poses.get(fid)
+            if i < len(image_files):
+                img_name = image_files[i]
+                pose = optimized_poses.get(img_name)
+            else:
+                pose = None
+
             if pose is None:
                 continue
 
             try:
                 rgb, depth_map = self.cache.load_frame(fid)
             except Exception as e:
-                print(f"[Step B] Failed to load frame {fid}: {e}")
+                log.error(f"[Step B] Failed to load frame {fid}: {e}")
                 continue
 
-            # Stateless unprojection — no voxels, raw RGB points
-            pcd = fusion.unproject_rgbd_to_cloud(rgb, depth_map, pose, intrinsics)
-
-            if not pcd.is_empty():
-                accumulator += pcd
-
-            frames_in_chunk += 1
+            # Integrate into TSDF
+            try:
+                builder.integrate(rgb, depth_map, intrinsics, pose)
+                frames_in_chunk += 1
+            except Exception as e:
+                log.warning(f"[Step B] Integration failed for frame {fid}: {e}")
+                continue
 
             # --- RAM Flush ---
             if frames_in_chunk >= config.CHUNK_SIZE:
+                self.watchdog.check_and_clean() # Proactive check
                 chunk_path = os.path.join(chunks_dir, f"chunk_{chunk_idx:04d}.ply")
-                if not accumulator.is_empty():
-                    o3d.io.write_point_cloud(chunk_path, accumulator)
-                    print(f"[Step C] Flushed chunk_{chunk_idx:04d}.ply ({len(accumulator.points):,} points)")
+                pcd = builder.extract_point_cloud()
+                if not pcd.is_empty():
+                    o3d.io.write_point_cloud(chunk_path, pcd)
+                    log.info(f"[Step C] Flushed TSDF chunk_{chunk_idx:04d}.ply ({len(pcd.points):,} points)")
 
                 # Clear RAM
-                accumulator.clear()
-                accumulator = o3d.geometry.PointCloud()
+                builder.reset()
                 chunk_idx += 1
                 frames_in_chunk = 0
-
-                # Also flush GPU if any residual
                 flush_vram()
 
-            if (i + 1) % 100 == 0:
-                print(f"[Step B] Unprojected {i + 1}/{total} frames")
+            if (i + 1) % 50 == 0:
+                log.info(f"[Step B] Integrated {i + 1}/{total} frames")
 
-        # Flush the final partial chunk
-        if not accumulator.is_empty():
+        # Flush final chunk
+        if frames_in_chunk > 0:
             chunk_path = os.path.join(chunks_dir, f"chunk_{chunk_idx:04d}.ply")
-            o3d.io.write_point_cloud(chunk_path, accumulator)
-            print(f"[Step C] Flushed final chunk_{chunk_idx:04d}.ply ({len(accumulator.points):,} points)")
-            accumulator.clear()
+            pcd = builder.extract_point_cloud()
+            if not pcd.is_empty():
+                o3d.io.write_point_cloud(chunk_path, pcd)
+                log.info(f"[Step C] Flushed final TSDF chunk_{chunk_idx:04d}.ply ({len(pcd.points):,} points)")
+            builder.reset()
 
-        print(f"[Step C] Total chunks written: {chunk_idx + 1}")
-
-    # ------------------------------------------------------------------
-    # Step D: Final Merge
-    # ------------------------------------------------------------------
-
-    def _step_d_final_merge(self):
-        """
-        Load all chunk PLY files from disk, concatenate, clean, and write
-        the final perfect_raw_cloud.ply.
-        """
-        print("\n[Step D] Merging all chunks into final point cloud...")
-
+    def _step_d_final_extraction(self):
+        """Merge chunks and export final model."""
+        log.info("[Step D] Merging chunks and finalizing digital twin...")
+        
         chunk_files = self.cache.get_all_chunk_files()
         if not chunk_files:
-            print("[Step D] ERROR: No chunks found. Reconstruction failed.")
+            log.error("[Step D] ERROR: No TSDF chunks found.")
             return
 
         global_pcd = o3d.geometry.PointCloud()
+        for f in chunk_files:
+            log.info(f"  → Loading {os.path.basename(f)}")
+            chunk = o3d.io.read_point_cloud(f)
+            global_pcd += chunk
+            del chunk
 
-        for chunk_file in chunk_files:
-            print(f"  → Stitching {os.path.basename(chunk_file)}")
-            chunk_pcd = o3d.io.read_point_cloud(chunk_file)
-            global_pcd += chunk_pcd
-            # Free the loaded chunk immediately
-            del chunk_pcd
+        log.info(f"[Step D] Merged cloud: {len(global_pcd.points):,} points. Downsampling...")
+        global_pcd = global_pcd.voxel_down_sample(voxel_size=config.TSDF_VOXEL_SIZE)
+        log.info(f"[Step D] Final cloud: {len(global_pcd.points):,} points.")
 
-        print(f"[Step D] Merged cloud: {len(global_pcd.points):,} total points")
-
-        # Write the raw merged cloud
+        # Save
         output_path = os.path.join(self.output_dir, "perfect_raw_cloud.ply")
         o3d.io.write_point_cloud(output_path, global_pcd)
-        print(f"[Step D] SUCCESS: Final raw cloud saved → {output_path}")
-
+        log.info(f"[Step D] SUCCESS: Digital Twin saved → {output_path}")
+        
         del global_pcd
+

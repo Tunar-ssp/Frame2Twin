@@ -53,10 +53,24 @@ MODEL_NAME = "depth-anything/Depth-Anything-V2-Metric-Indoor-Large-hf"
 NEAR = 0.1
 FAR = 20.0
 
+# --- COLMAP SfM Configuration ---
+USE_COLMAP = True                     # Use COLMAP for bundle-adjusted poses (highly recommended)
+COLMAP_USE_GPU = True                 # Enable CUDA acceleration for SIFT extraction/matching
+COLMAP_MATCHER = "exhaustive_matcher" # Forced exhaustive for high accuracy
+COLMAP_MAX_IMAGE_DIM = 2048           # Higher resolution for better feature tracking
+SEQUENTIAL_MATCHER_THRESHOLD = 1000   # Use exhaustive up to 1000 images for best quality
+COLMAP_NUM_THREADS = 8                # CPU threads for mapping phase
+
+# --- Reconstruction (TSDF / Poisson) ---
+TSDF_VOXEL_SIZE = 0.01                # 1cm voxels for high-fidelity surfaces (requires good poses)
+TSDF_TRUNCATION = 0.05                # 5cm truncation distance
+POISSON_DEPTH = 11                    # Professional-grade surface reconstruction
+
 # --- GPU / VRAM Management ---
-VRAM_WATCHDOG_THRESHOLD = 0.85   # Trigger cleanup at 85% usage
+VRAM_WATCHDOG_THRESHOLD = 0.80   # Trigger cleanup at 80% usage (more aggressive)
 SUB_BATCH_SIZE = 1               # Per-frame inference sub-batching
 FLUSH_GPU_EVERY_CHUNK = True
+VRAM_FLUSH_INTERVAL = 10         # Flush every 10 frames during live capture
 
 # --- Camera Intrinsics ---
 # Default for 35mm film equivalent focal length mapping

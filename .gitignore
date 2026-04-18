@@ -73,3 +73,6 @@ merged_files.txt
 notebook.ipynb
 live.ipynb
 test.ipynb
+semantic_engine/dataset
+runs/detect/Warehouse_Final
+runs/warehouse_model_local

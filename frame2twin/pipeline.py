@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import open3d as o3d
 
-from . import config, depth, registration, graph, fusion
+from . import config, depth, registration, graph, fusion, camera
 from .streamer import InputStreamer
 from .checkpoint import CacheManager
 from .gpu import flush_vram
@@ -35,13 +35,15 @@ class LiveCapturePipeline:
         self.output_dir = output_dir
         self.streamer = InputStreamer(source)
         self.de = depth.DepthEngine()
-        self.tracker = registration.DenseStreamTracker()
 
-        self.intrinsics = o3d.camera.PinholeCameraIntrinsic(
-            config.MAX_IMAGE_DIM, config.MAX_IMAGE_DIM,
-            config.DEFAULT_FOCAL_PX, config.DEFAULT_FOCAL_PX,
-            config.MAX_IMAGE_DIM / 2, config.MAX_IMAGE_DIM / 2
-        )
+        if self.streamer.mode == "photo":
+            self.tracker = registration.SparsePhotoTracker()
+        else:
+            self.tracker = registration.DenseStreamTracker()
+
+        # Intrinsics will be set on the first frame (we need to know actual dims)
+        self.intrinsics = None
+        self._source_folder = source if isinstance(source, str) and os.path.isdir(source) else None
 
         # Queues
         self.raw_q = queue.Queue(maxsize=10)
@@ -149,6 +151,29 @@ class LiveCapturePipeline:
 
             frame_id, curr_img, curr_depth = item
 
+            # --- Compute intrinsics from first frame's actual dimensions ---
+            if self.intrinsics is None:
+                h, w = curr_img.shape[:2]
+                if self._source_folder:
+                    result = camera.estimate_intrinsics_from_folder(
+                        self._source_folder, w, h
+                    )
+                    if result:
+                        fx, fy, cx, cy = result
+                    else:
+                        # Fallback: assume 26mm phone camera
+                        fx = camera.focal_35mm_to_pixels(26.0, w)
+                        fy = fx
+                        cx, cy = w / 2.0, h / 2.0
+                else:
+                    fx = camera.focal_35mm_to_pixels(26.0, w)
+                    fy = fx
+                    cx, cy = w / 2.0, h / 2.0
+
+                self.intrinsics = o3d.camera.PinholeCameraIntrinsic(w, h, fx, fy, cx, cy)
+                self.cache.save_intrinsics(self.intrinsics)
+                print(f"[Live] Intrinsics set: {w}x{h}, fx={fx:.1f}, fy={fy:.1f}")
+
             # --- 1. Sequential Tracking ---
             if prev_img is not None:
                 try:
@@ -200,9 +225,6 @@ class LiveCapturePipeline:
 
     def run(self):
         """Start the live capture pipeline."""
-        # Save intrinsics to manifest
-        self.cache.save_intrinsics(self.intrinsics)
-
         # Check for resume
         start_frame, self._start_T = self.cache.get_resume_point()
 
@@ -241,10 +263,23 @@ class PostProcessPipeline:
         D. Final Merge          — Concatenate chunks → perfect_raw_cloud.ply
     """
 
-    def __init__(self, output_dir):
+    def __init__(self, output_dir, source=None):
         self.output_dir = output_dir
         self.cache = CacheManager(output_dir, config.CACHE_DIR_NAME)
-        self.tracker = registration.DenseStreamTracker()
+        
+        # Auto-select tracker for offline overlap matching
+        mode = "photo" # Default fallback for offline processing
+        if source and os.path.exists(source):
+            try:
+                temp_streamer = InputStreamer(source)
+                mode = temp_streamer.mode
+            except ValueError:
+                pass
+                
+        if mode == "photo":
+            self.tracker = registration.SparsePhotoTracker()
+        else:
+            self.tracker = registration.DenseStreamTracker()
 
     def run(self):
         """Execute the full post-processing pipeline."""

@@ -13,7 +13,7 @@ class PoseGraphManager:
 
     def add_node(self, pose, uncertain=False):
         """Adds a pose to the graph."""
-        node = o3d.pipelines.registration.PoseGraphNode(np.linalg.inv(pose))
+        node = o3d.pipelines.registration.PoseGraphNode(pose)
         self.pose_graph.nodes.append(node)
         return len(self.pose_graph.nodes) - 1
 
@@ -36,7 +36,7 @@ class PoseGraphManager:
         
         option = o3d.pipelines.registration.GlobalOptimizationOption(
             max_correspondence_distance=config.VOXEL_SIZE * 1.5,
-            edge_pruning_similarity_threshold=0.75,
+            edge_prune_threshold=0.75,
             preference_loop_closure=1.0, # Increase to prioritize loop closures
             reference_node=0
         )
@@ -58,7 +58,7 @@ class PoseGraphManager:
         poses = []
         for node in self.pose_graph.nodes:
             # PGO stores poses in the nodes
-            poses.append(np.linalg.inv(node.pose))
+            poses.append(np.copy(node.pose))
         return poses
 
     def save_graph(self, path):

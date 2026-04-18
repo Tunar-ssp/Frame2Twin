@@ -3,6 +3,24 @@ import os
 import glob
 from . import config
 
+
+def _resize_preserve_aspect(frame, max_dim):
+    """Resize so the longest edge equals max_dim, preserving aspect ratio."""
+    h, w = frame.shape[:2]
+    if max(h, w) <= max_dim:
+        return frame
+    if w >= h:
+        new_w = max_dim
+        new_h = int(h * max_dim / w)
+    else:
+        new_h = max_dim
+        new_w = int(w * max_dim / h)
+    # Ensure even dimensions for video codec compatibility
+    new_w = new_w if new_w % 2 == 0 else new_w + 1
+    new_h = new_h if new_h % 2 == 0 else new_h + 1
+    return cv2.resize(frame, (new_w, new_h))
+
+
 class InputStreamer:
     """
     Modular Input Orchestrator.
@@ -23,7 +41,6 @@ class InputStreamer:
             if not self.cap.isOpened():
                 raise ValueError(f"Failed to open video source: {source}")
         elif self.mode == "photo":
-            # Support multiple image extensions
             exts = ('*.jpg', '*.jpeg', '*.png')
             for ext in exts:
                 self.photo_list.extend(glob.glob(os.path.join(source, ext)))
@@ -36,7 +53,7 @@ class InputStreamer:
     def _determine_mode(self, source):
         """Auto-detects the input modality"""
         if isinstance(source, int) or str(source).isdigit():
-            return "live" # Webcam ID
+            return "live"
         elif os.path.isfile(source) and str(source).lower().endswith(('.mp4', '.avi', '.mov', '.mkv')):
             return "video"
         elif os.path.isdir(source):
@@ -51,9 +68,8 @@ class InputStreamer:
         if self.mode in ["live", "video"]:
             try:
                 if self.mode == "video":
-                    # For pre-recorded video, read the native FPS and calculate skip interval
                     native_fps = self.cap.get(cv2.CAP_PROP_FPS)
-                    if native_fps <= 0: native_fps = 30 # Fallback
+                    if native_fps <= 0: native_fps = 30
                     target_fps = config.TARGET_FPS
                     skip_frames = max(1, int(native_fps / target_fps))
                     print(f"[Streamer] Video FPS: {native_fps:.1f}. Target: {target_fps}. Processing 1 in {skip_frames} frames.")
@@ -66,7 +82,7 @@ class InputStreamer:
                         if raw_frame_count % skip_frames == 0:
                             if frame_id >= start_frame:
                                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                                frame_resized = cv2.resize(frame_rgb, (config.MAX_IMAGE_DIM, config.MAX_IMAGE_DIM))
+                                frame_resized = _resize_preserve_aspect(frame_rgb, config.MAX_IMAGE_DIM)
                                 yield frame_id, frame_resized
                             frame_id += 1
                             
@@ -85,7 +101,7 @@ class InputStreamer:
                         current_time = time.time()
                         if current_time - last_frame_time >= frame_interval_sec:
                             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                            frame_resized = cv2.resize(frame_rgb, (config.MAX_IMAGE_DIM, config.MAX_IMAGE_DIM))
+                            frame_resized = _resize_preserve_aspect(frame_rgb, config.MAX_IMAGE_DIM)
                             yield frame_id, frame_resized
                             frame_id += 1
                             last_frame_time = current_time
@@ -104,7 +120,7 @@ class InputStreamer:
                 if frame is None: continue
                     
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame_resized = cv2.resize(frame_rgb, (config.MAX_IMAGE_DIM, config.MAX_IMAGE_DIM))
+                frame_resized = _resize_preserve_aspect(frame_rgb, config.MAX_IMAGE_DIM)
                 
                 yield frame_id, frame_resized
                 frame_id += 1

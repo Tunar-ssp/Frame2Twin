@@ -31,7 +31,7 @@ VRAM_FLUSH_INTERVAL = 20          # Flush CUDA cache every N frames during live 
 BATCH_SIZE = 30           # 8GB VRAM limit (DA3-LARGE-1.1)
 BATCH_OVERLAP = 15        # 50% overlap for Sim(3) consensus
 FRAGMENT_SIZE = 100       # Large fragments for warehouse stability
-MAX_IMAGE_DIM = 504       # DA3 native processing resolution
+MAX_IMAGE_DIM = 1024      # High resolution for stable SIFT tracking
 
 # Phase 2 & 3: Global Alignment (PGO)
 SIM3_CONSENSUS_THRESHOLD = 0.05  # Max error after Umeyama (meters)
@@ -46,12 +46,12 @@ TSDF_TRUNCATION = 0.04          # 4cm truncation for noise rejection
 TSDF_COLOR_TYPE = "RGB8"
 CONFIDENCE_THRESHOLD = 0.6      # DA3 confidence filter (0-1)
 
-# --- Depth Estimation (DA3) ---
-MODEL_NAME = "depth-anything/Depth-Anything-V2-Large-hf"
+# --- Depth Estimation (DA-V2 Metric Indoor) ---
+# Uses the metric-fine-tuned model that outputs DIRECT depth in meters.
+# No disparity inversion needed — the model was trained on Hypersim (indoor scenes).
+MODEL_NAME = "depth-anything/Depth-Anything-V2-Metric-Indoor-Large-hf"
 NEAR = 0.1
-FAR = 10.0
-DEPTH_SCALE = 1.0
-GLOBAL_DISPARITY_PERCENTILE = 98  # For metric normalization
+FAR = 20.0
 
 # --- GPU / VRAM Management ---
 VRAM_WATCHDOG_THRESHOLD = 0.85   # Trigger cleanup at 85% usage

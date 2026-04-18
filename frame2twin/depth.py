@@ -6,9 +6,10 @@ from . import config
 
 class DepthEngine:
     """
-    Pass 2: Real-Time Neural Depth Predictor.
-    Designed to sit natively on a dedicated GPU thread and consume frames 
-    as they stream in.
+    Neural Metric Depth Estimator using Depth Anything V2 (Metric Indoor).
+
+    This uses the Hypersim-fine-tuned checkpoint that outputs DIRECT depth
+    in meters — no disparity inversion or arbitrary scale factors needed.
     """
     def __init__(self, device="cuda"):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -16,9 +17,9 @@ class DepthEngine:
         self.model = None
 
     def start_engine(self):
-        """Loads model into isolated VRAM."""
+        """Loads model into VRAM."""
         if self.model is None:
-            print(f"[DepthEngine] Booting DA-V2 Core on {self.device}...")
+            print(f"[DepthEngine] Booting DA-V2 Metric Indoor on {self.device}...")
             self.processor = AutoImageProcessor.from_pretrained(config.MODEL_NAME)
             self.model = AutoModelForDepthEstimation.from_pretrained(config.MODEL_NAME).to(self.device)
             self.model.eval()
@@ -30,31 +31,29 @@ class DepthEngine:
 
     @torch.no_grad()
     def infer_single(self, img_rgb):
-        """Processes a single stream frame with sub-30ms latency target."""
+        """
+        Processes a single frame and returns metric depth in meters.
+
+        The Metric Indoor model outputs depth directly — the raw output
+        IS the depth in meters. No disparity inversion needed.
+        """
         inputs = self.processor(images=img_rgb, return_tensors="pt").to(self.device)
         outputs = self.model(**inputs)
-        
+
+        # Resize to match input image dimensions
         post_processed = torch.nn.functional.interpolate(
             outputs.predicted_depth.unsqueeze(1),
             size=img_rgb.shape[:2],
             mode="bicubic", align_corners=False
         )
-        
-        disparity = post_processed.squeeze().cpu().numpy()
-        
-        # Pseudo-metric depth calculation
-        # Raw DA v2 disparity is relative inverse depth.
-        # We avoid per-frame min-max scaling to preserve spatial structure across frames.
-        # Ensure parity and prevent division by zero using safe numerical bounds.
-        disparity = np.clip(disparity, 1e-4, None)
-        depth = config.DEPTH_SCALE / disparity
-        
-        # Soft clipping to prevent infinity outliers
-        depth_metric = np.clip(depth, config.NEAR, 20.0)
-        
+
+        # The metric model outputs depth directly in meters
+        depth_meters = post_processed.squeeze().cpu().numpy()
+
+        # Clip to valid range — reject near-zero and far outliers
+        depth_metric = np.clip(depth_meters, config.NEAR, config.FAR)
+
         # Explicit VRAM Cleanup
-        del inputs
-        del outputs
-        del post_processed
-        
+        del inputs, outputs, post_processed
+
         return depth_metric.astype(np.float32)

@@ -21,16 +21,26 @@ def clean_point_cloud(pcd_path, output_dir):
 
 
 def run_live_mode(source, output_dir):
-    """Run the Live Capture Pipeline with optional live visualization."""
     live = pipeline.LiveCapturePipeline(source, output_dir)
+    
+    # Boot engine FIRST before opening UI window to prevent blank frozen window during model download
+    print("[System] Pre-booting AI models... (May take a few minutes if downloading)")
+    live.de.start_engine()
+    
     live.run()
 
-    if config.LIVE_VISUALIZATION:
+    # Only show live window if the config allows it AND we are not just processing a folder of photos offline.
+    show_live_window = config.LIVE_VISUALIZATION and live.streamer.mode == "live"
+
+    if show_live_window:
         print("[UI] Booting Live 3D Preview Viewer...")
         vis = o3d.visualization.Visualizer()
         vis.create_window(window_name="Frame2Twin Live Preview", width=1280, height=720)
 
         pcd_geom = o3d.geometry.PointCloud()
+        # Open3D crashes/freezes the camera if an empty geometry is added. Add a dummy point.
+        pcd_geom.points = o3d.utility.Vector3dVector([[0.0, 0.0, 0.0]])
+        pcd_geom.colors = o3d.utility.Vector3dVector([[0.0, 0.0, 0.0]])
         vis.add_geometry(pcd_geom)
 
         last_update = time.time()
@@ -56,15 +66,17 @@ def run_live_mode(source, output_dir):
         vis.destroy_window()
         live.wait()
     else:
-        # Already joined inside run() when LIVE_VISUALIZATION is False
-        pass
+        # Wait for the background threads to finish processing the offline photos
+        print("[System] Processing photos offline in the background. Please wait...")
+        live.wait()
 
     return live
 
 
-def run_postprocess_mode(output_dir):
+def run_postprocess_mode(output_dir, source=None):
     """Run the Post-Processing Pipeline on an existing cache."""
-    pp = pipeline.PostProcessPipeline(output_dir)
+    from frame2twin.pipeline import PostProcessPipeline
+    pp = PostProcessPipeline(output_dir, source=source)
     success = pp.run()
     return success
 
@@ -123,7 +135,7 @@ Examples:
 
     if args.mode in ("postprocess", "full"):
         print("\n" + "-" * 70)
-        success = run_postprocess_mode(args.output)
+        success = run_postprocess_mode(args.output, source)
 
         if success:
             # Clean the final cloud

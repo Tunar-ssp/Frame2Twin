@@ -93,3 +93,7 @@ def clean_pcd(pcd):
              f"(removed {removed:,} points, {pct:.1f}%)")
 
     return pcd
+
+
+# Backward-compatibility alias
+clean_point_cloud_aggressive = clean_pcd

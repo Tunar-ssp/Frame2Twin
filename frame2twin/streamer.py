@@ -2,6 +2,7 @@ import cv2
 import os
 import glob
 from . import config
+from .logger import log
 
 
 def _resize_preserve_aspect(frame, max_dim):
@@ -34,7 +35,7 @@ class InputStreamer:
         self.photo_list = []
         self.photo_idx = 0
 
-        print(f"[Streamer] Initialized in Mode: {self.mode.upper()}")
+        log.info(f"[Streamer] Initialized in Mode: {self.mode.upper()}")
         
         if self.mode == "live" or self.mode == "video":
             self.cap = cv2.VideoCapture(source)
@@ -72,7 +73,7 @@ class InputStreamer:
                     if native_fps <= 0: native_fps = 30
                     target_fps = config.TARGET_FPS
                     skip_frames = max(1, int(native_fps / target_fps))
-                    print(f"[Streamer] Video FPS: {native_fps:.1f}. Target: {target_fps}. Processing 1 in {skip_frames} frames.")
+                    log.info(f"[Streamer] Video FPS: {native_fps:.1f}. Target: {target_fps}. Processing 1 in {skip_frames} frames.")
                     
                     raw_frame_count = 0
                     while True:
@@ -93,7 +94,7 @@ class InputStreamer:
                     frame_interval_sec = 1.0 / config.TARGET_FPS
                     last_frame_time = time.time() - frame_interval_sec
                     
-                    print(f"[Streamer] Live input throttled to {config.TARGET_FPS} FPS.")
+                    log.info(f"[Streamer] Live input throttled to {config.TARGET_FPS} FPS.")
                     while True:
                         ret, frame = self.cap.read()
                         if not ret: break
@@ -108,7 +109,7 @@ class InputStreamer:
             finally:
                 if self.cap is not None:
                     self.cap.release()
-                    print("[Streamer] Camera/Video resource released.")
+                    log.info("[Streamer] Camera/Video resource released.")
             
         elif self.mode == "photo":
             for path in self.photo_list:

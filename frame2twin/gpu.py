@@ -1,75 +1,104 @@
-import torch
+"""
+GPU & System Resource Management.
+
+Provides VRAM monitoring, automatic cleanup, and hardware capability detection.
+Designed for 8GB VRAM GPUs (RTX 4060) but adapts to any hardware.
+"""
+
 import gc
-import psutil
 import os
+import torch
+import psutil
+
 from . import config
+from .logger import log
+
 
 class VRAMWatchdog:
     """
-    Utility to monitor and manage VRAM on 8GB GPUs (RTX 4060).
-    Aggressively clears cache and triggers garbage collection to prevent OOM.
+    Monitors GPU VRAM usage and triggers cleanup when threshold is exceeded.
+    Prevents OOM crashes by proactively freeing memory.
     """
-    def __init__(self, threshold=config.VRAM_WATCHDOG_THRESHOLD):
-        self.threshold = threshold
+
+    def __init__(self, threshold=None):
+        self.threshold = threshold or config.VRAM_WATCHDOG_THRESHOLD
         self.device = torch.cuda.current_device() if torch.cuda.is_available() else None
-        print(f"[GPU] Watchdog initialized. Threshold: {self.threshold * 100}%")
+
+        if self.device is not None:
+            props = torch.cuda.get_device_properties(self.device)
+            log.info(f"[GPU] Watchdog initialized on {props.name} "
+                     f"({props.total_memory / 1024**3:.1f} GB, threshold: {self.threshold * 100:.0f}%)")
+        else:
+            log.warning("[GPU] No CUDA device. Watchdog disabled.")
 
     def get_vram_usage(self):
-        """Returns current VRAM usage fraction."""
+        """Returns current VRAM usage as a fraction [0.0, 1.0]."""
         if self.device is None:
             return 0.0
-        
-        # Using torch's memory stats
         allocated = torch.cuda.memory_allocated(self.device)
         total = torch.cuda.get_device_properties(self.device).total_memory
-        return allocated / total
+        return allocated / total if total > 0 else 0.0
+
+    def get_vram_mb(self):
+        """Returns (allocated_mb, total_mb) tuple."""
+        if self.device is None:
+            return 0.0, 0.0
+        allocated = torch.cuda.memory_allocated(self.device) / (1024 ** 2)
+        total = torch.cuda.get_device_properties(self.device).total_memory / (1024 ** 2)
+        return allocated, total
 
     def check_and_clean(self, force=False):
-        """Checks if usage exceeds threshold and triggers cleanup."""
+        """Check VRAM usage and trigger cleanup if threshold exceeded."""
         usage = self.get_vram_usage()
-        
+
         if force or usage > self.threshold:
             if not force:
-                print(f"[GPU] WARNING: High VRAM usage detected ({usage * 100:.1f}%). Cleaning up...")
-            
-            # 1. Clear torch internal cache
+                alloc, total = self.get_vram_mb()
+                log.warning(f"[GPU] High VRAM: {alloc:.0f}/{total:.0f} MB ({usage * 100:.1f}%). Cleaning...")
+
             torch.cuda.empty_cache()
-            
-            # 2. Python garbage collection
             gc.collect()
-            
-            # 3. Synchronize device
-            torch.cuda.synchronize()
-            
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
             new_usage = self.get_vram_usage()
             if not force:
-                print(f"[GPU] Cleanup complete. VRAM: {new_usage * 100:.1f}%")
-        
+                new_alloc, total = self.get_vram_mb()
+                log.info(f"[GPU] Cleanup done: {new_alloc:.0f}/{total:.0f} MB ({new_usage * 100:.1f}%)")
+
         return usage
 
     def log_status(self):
-        """Standard logging for the pipeline status."""
-        usage = self.get_vram_usage()
-        # System RAM too
-        ram = psutil.virtual_memory().percent
-        print(f"[GPU] VRAM: {usage * 100:.1f}% | RAM: {ram:.1f}%")
+        """Log current GPU + system RAM status."""
+        if self.device is not None:
+            alloc, total = self.get_vram_mb()
+            log.info(f"[GPU] VRAM: {alloc:.0f}/{total:.0f} MB ({self.get_vram_usage() * 100:.1f}%)"
+                     f" | RAM: {psutil.virtual_memory().percent:.1f}%")
+        else:
+            log.info(f"[GPU] No GPU | RAM: {psutil.virtual_memory().percent:.1f}%")
+
 
 def flush_vram():
-    """Alias for thorough cleanup."""
+    """Thorough GPU memory cleanup."""
     gc.collect()
-    torch.cuda.empty_cache()
     if torch.cuda.is_available():
+        torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
-class SubBatcher:
-    """
-    Helper for DA3 inference to handle sub-batching 
-    and avoid memory spikes.
-    """
-    def __init__(self, full_batch_size):
-        self.full_batch_size = full_batch_size
-        self.sub_size = config.SUB_BATCH_SIZE
-        
-    def get_ranges(self):
-        for i in range(0, self.full_batch_size, self.sub_size):
-            yield (i, min(i + self.sub_size, self.full_batch_size))
+
+def get_system_info():
+    """Return a dict of system hardware capabilities."""
+    info = {
+        "cpu_count": os.cpu_count(),
+        "ram_total_gb": psutil.virtual_memory().total / (1024 ** 3),
+        "ram_available_gb": psutil.virtual_memory().available / (1024 ** 3),
+        "gpu_available": torch.cuda.is_available(),
+    }
+
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        info["gpu_name"] = props.name
+        info["gpu_vram_gb"] = props.total_memory / (1024 ** 3)
+        info["gpu_compute_capability"] = f"{props.major}.{props.minor}"
+
+    return info

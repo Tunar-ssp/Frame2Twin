@@ -1,89 +1,165 @@
+"""
+Frame2Twin v6 — Production Configuration.
+
+All tunable parameters in one place. Auto-detects hardware capabilities
+(CPU cores, GPU VRAM) and sets optimal defaults.
+"""
+
 import os
+import multiprocessing
 
-# ==========================================
-# Frame2Twin v3 — Sub-Map Digital Twin Config
-# DA3 + COLMAP Hybrid Pipeline
-# Optimized for RTX 4060 Laptop (8GB VRAM)
-# ==========================================
+# ======================================================================
+# Hardware Auto-Detection
+# ======================================================================
 
-# --- Input/Output Paths ---
+CPU_COUNT = multiprocessing.cpu_count()
+
+def _detect_gpu_vram_gb():
+    """Detect available GPU VRAM in GB. Returns 0 if no GPU."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            return props.total_memory / (1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+GPU_VRAM_GB = _detect_gpu_vram_gb()
+
+# ======================================================================
+# Input/Output Paths
+# ======================================================================
+
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 IMAGE_DIR = os.path.join(BASE_DIR, "../images/myroom_frames")
-OUTPUT_DIR = os.path.join(BASE_DIR, "../digital_twin_output")
+OUTPUT_DIR = os.path.join(BASE_DIR, "../digital_twin")
 
-# --- Sub-Mapping (NEW — replaces monolithic approach) ---
-SUBMAP_WINDOW_SIZE = 40           # Frames per sub-map
-SUBMAP_OVERLAP = 10              # Overlap between adjacent sub-maps
-MAX_FRAMES = 0                   # 0 = disabled (sub-maps handle scale, don't discard data)
+# ======================================================================
+# Depth Model (DA3 Pose-Conditioned)
+# ======================================================================
 
-# --- Depth Model (DA3 Pose-Conditioned) ---
-DA3_MODEL_NAME = "da3-large"          # 0.35B params, ~2.5GB VRAM (safe for 8GB)
-DA3_BATCH_SIZE = 6                    # Images per batch (initial — auto-halves on OOM)
-DA3_MIN_BATCH_SIZE = 1                # Minimum before giving up
-DA3_BATCH_OVERLAP = 2                 # Overlap between consecutive batches
-DA3_PROCESS_RES = 518                 # Safer for 8GB VRAM with headroom
-DA3_CONF_THRESHOLD = 0.6             # Confidence filter — reject bad depth
+DA3_MODEL_NAME = "da3-large"
+DA3_BATCH_SIZE = 8 if round(GPU_VRAM_GB) >= 8 else 4
+DA3_MIN_BATCH_SIZE = 1
+DA3_BATCH_OVERLAP = 2
+DA3_PROCESS_RES = 518
+DA3_CONF_THRESHOLD = 0.6
 
-# --- Legacy DA2 (kept for fallback) ---
+# ======================================================================
+# Legacy DA2 (kept for fallback / depth.py compatibility)
+# ======================================================================
+
 MODEL_NAME = "depth-anything/Depth-Anything-V2-Metric-Indoor-Large-hf"
 
-# --- Depth Clipping ---
-NEAR = 0.1                           # Minimum valid depth (meters)
-FAR = 10.0                           # Maximum valid depth (meters)
+# ======================================================================
+# Metric Scale Control
+# ======================================================================
 
-# --- COLMAP / HLOC SfM Configuration ---
+NEAR = 0.1       # Minimum valid depth (meters)
+FAR = 10.0       # Maximum valid depth (meters)
+
+# ======================================================================
+# SfM Configuration (HLOC)
+# ======================================================================
+
 USE_COLMAP = True
 COLMAP_USE_GPU = True
 COLMAP_MAX_IMAGE_DIM = 2048
-COLMAP_NUM_THREADS = 8
+COLMAP_NUM_THREADS = min(CPU_COUNT, 16)
 
 # HLOC Feature Extraction & Matching
-HLOC_FEATURE_CONF = "superpoint_aether" # SuperPoint
-HLOC_MATCHER_CONF = "superglue" # SuperGlue
-HLOC_NUM_MATCHES = 15 # min_num_matches for COLMAP mapper
+HLOC_FEATURE_CONF = "superpoint_max"
+HLOC_MATCHER_CONF = "superpoint+lightglue"
+HLOC_NUM_MATCHES = 15
+HLOC_NUM_RETRIEVAL_MATCHES = 20  # Top-K pairs from NetVLAD retrieval
 
-# --- Frame Selection ---
-FRAME_SELECTION_STRATEGY = "all"      # "all" for sub-map mode (was "uniform")
+# ======================================================================
+# Frame Selection
+# ======================================================================
 
-# --- TSDF Volumetric Fusion ---
-TSDF_VOXEL_SIZE = 0.02              # 2cm voxels — reduces noise while keeping detail
-TSDF_TRUNCATION = 0.08              # 8cm truncation — handles depth inconsistencies
+FRAME_SELECTION_STRATEGY = "all"
+MAX_FRAMES = 0               # 0 = disabled
 
-# --- Aliases for modules that reference older names ---
-VOXEL_SIZE = TSDF_VOXEL_SIZE         # Used by graph.py PoseGraphManager
+# ======================================================================
+# TSDF Volumetric Fusion
+# ======================================================================
 
-# --- Pipeline Control ---
-CHUNK_SIZE = 50                      # Frames per TSDF chunk before flushing to disk
+TSDF_VOXEL_SIZE = 0.02       # 2cm voxels
+TSDF_TRUNCATION = 0.08       # 8cm truncation
+
+# Alias used by graph.py PoseGraphManager
+VOXEL_SIZE = TSDF_VOXEL_SIZE
+
+# ======================================================================
+# Pipeline & Resource Control
+# ======================================================================
+
+CHUNK_SIZE = 50
 CACHE_DIR_NAME = "_cache"
+CHECKPOINT_COLMAP = True
+CHECKPOINT_DA3 = True
 VRAM_FLUSH_INTERVAL = 10
 
-# --- Checkpointing ---
-CHECKPOINT_COLMAP = True             # Reuse COLMAP results if they exist
-CHECKPOINT_DA3 = True                # Reuse DA3 depth maps if they exist
+# ======================================================================
+# GPU / VRAM Management
+# ======================================================================
 
-# --- Performance & Control ---
+VRAM_WATCHDOG_THRESHOLD = 0.85
+FLUSH_GPU_EVERY_CHUNK = True
+SUB_BATCH_SIZE = 2
+
+# ======================================================================
+# Performance Tuning
+# ======================================================================
+
 TARGET_FPS = 5
 MAX_IMAGE_DIM = 1024
+NUM_THREADS = min(CPU_COUNT, 16)  # For OMP/MKL/PyTorch
 
-# --- GPU / VRAM Management ---
-VRAM_WATCHDOG_THRESHOLD = 0.80
-FLUSH_GPU_EVERY_CHUNK = True
-SUB_BATCH_SIZE = 2                   # Used by gpu.py SubBatcher
+# ======================================================================
+# Camera Intrinsics (Fallback)
+# ======================================================================
 
-# --- Camera Intrinsics (Fallback) ---
 DEFAULT_FOCAL_PX = 1200.0
 FOV_H = 65.0
 
-# --- Fragment Registration (NEW) ---
-FITNESS_THRESHOLD = 0.3              # Minimum ICP fitness to accept registration
-ICP_VOXEL_SIZE = 0.05               # Voxel size for ICP downsampling
-ICP_MAX_CORRESPONDENCE = 0.10       # Max correspondence distance for fine ICP
-SCALE_SAMPLE_FRAMES = 5             # Frames per sub-map to sample for scale estimation
+# ======================================================================
+# Fragment Registration
+# ======================================================================
 
-# --- Cleaning (AGGRESSIVE multi-pass) ---
+FITNESS_THRESHOLD = 0.3
+ICP_VOXEL_SIZE = 0.05
+ICP_MAX_CORRESPONDENCE = 0.10
+SCALE_SAMPLE_FRAMES = 5
+
+# ======================================================================
+# Sub-Mapping (Legacy — kept for backward compatibility)
+# ======================================================================
+
+SUBMAP_WINDOW_SIZE = 40
+SUBMAP_OVERLAP = 10
+
+# ======================================================================
+# Post-Processing / Cleaning
+# ======================================================================
+
 POISSON_DEPTH = 10
-CLEAN_STATISTICAL_NB = 30           # More neighbors for better outlier detection
-CLEAN_STATISTICAL_STD = 1.5         # Tighter threshold — remove more outliers
-CLEAN_RADIUS_NB = 20                # Require 20 neighbors within radius
-CLEAN_RADIUS_VAL = 0.04             # 4cm search radius
-DOWNSAMPLE_VOXEL_SIZE = 0.005       # 5mm final voxel — deduplicates overlapping points
+CLEAN_STATISTICAL_NB = 30
+CLEAN_STATISTICAL_STD = 1.2
+CLEAN_RADIUS_NB = 20
+CLEAN_RADIUS_VAL = 0.05
+DOWNSAMPLE_VOXEL_SIZE = 0.005  # 5mm final point density
+
+# ======================================================================
+# Export Options
+# ======================================================================
+
+EXPORT_MESH = False           # Set True to also export a triangle mesh
+EXPORT_FORMAT = "ply"         # "ply" or "glb"
+
+# ======================================================================
+# Profiling
+# ======================================================================
+
+ENABLE_TIMING = True          # Log per-phase wall-clock times

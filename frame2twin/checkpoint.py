@@ -184,7 +184,7 @@ class CacheManager:
         depth_hash = _sha256_file(depth_path)
 
         # Optional: Save as JPG for COLMAP SfM
-        if config.USE_COLMAP:
+        if getattr(config, 'USE_COLMAP', False):
             colmap_dir = self.get_colmap_image_dir()
             # COLMAP expects filename to be unique and consistent
             # We use padded frame ID to ensure sorted order works

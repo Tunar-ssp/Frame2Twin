@@ -1,27 +1,62 @@
 """
-Frame2Twin v2 — Entry Point.
+Frame2Twin v6 — Entry Point.
 
 Usage:
     python build_twin.py ./images/myroom_frames
     python build_twin.py ./images/myroom_frames -o ./output
+    python build_twin.py ./images/myroom_frames --mesh
+    python build_twin.py ./images/myroom_frames --no-cache
 """
 import os
 import sys
 import argparse
+
+# ── Hardware Optimization (must be set BEFORE any torch/numpy imports) ──
+import multiprocessing
+_cpu_count = multiprocessing.cpu_count()
+_thread_count = str(min(_cpu_count, 16))
+
+os.environ["OMP_NUM_THREADS"] = _thread_count
+os.environ["MKL_NUM_THREADS"] = _thread_count
+os.environ["OPENBLAS_NUM_THREADS"] = _thread_count
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+os.environ["QT_QPA_PLATFORM"] = "offscreen"  # Prevent Qt conflicts
+
 import open3d as o3d
-from frame2twin import config, cleaning
+from frame2twin import config
 from frame2twin.pipeline import ReconstructionPipeline
 from frame2twin.logger import log
 
-# --- Stability & Performance Tuning ---
-os.environ["OMP_NUM_THREADS"] = "8"
-os.environ["MKL_NUM_THREADS"] = "8"
-os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-# Prevent Qt plugin conflicts between OpenCV and COLMAP
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+def _optimize_torch():
+    """Configure PyTorch for maximum hardware utilization."""
+    try:
+        import torch
+
+        # CPU threading
+        torch.set_num_threads(min(_cpu_count, 16))
+        torch.set_num_interop_threads(min(_cpu_count, 8))
+
+        # GPU optimization
+        if torch.cuda.is_available():
+            # cuDNN benchmark mode: 10-20% speedup for fixed input sizes
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.enabled = True
+
+            gpu_name = torch.cuda.get_device_name(0)
+            vram = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            log.info(f"[Hardware] GPU: {gpu_name} ({vram:.1f} GB VRAM)")
+        else:
+            log.warning("[Hardware] No CUDA GPU detected. Using CPU only.")
+
+        log.info(f"[Hardware] CPU: {_cpu_count} cores, {_thread_count} threads allocated")
+
+    except ImportError:
+        log.warning("[Hardware] PyTorch not found. GPU optimization skipped.")
 
 
 def global_exception_handler(exctype, value, traceback):
+    """Catch uncaught exceptions and log them properly."""
     if issubclass(exctype, KeyboardInterrupt):
         sys.__excepthook__(exctype, value, traceback)
         return
@@ -30,30 +65,27 @@ def global_exception_handler(exctype, value, traceback):
 sys.excepthook = global_exception_handler
 
 
-def clean_point_cloud(pcd_path, output_dir):
-    """Clean the final point cloud to remove outliers."""
-    log.info(f"[Build] Loading raw cloud for cleaning: {pcd_path}")
-    pcd = o3d.io.read_point_cloud(pcd_path)
-    pcd_final = cleaning.clean_pcd(pcd)
-
-    final_pcd_path = os.path.join(output_dir, "digital_twin_cleaned.ply")
-    o3d.io.write_point_cloud(final_pcd_path, pcd_final)
-    log.info(f"[Build] SUCCESS: Cleaned point cloud saved to {final_pcd_path}")
-
-
 def main():
     parser = argparse.ArgumentParser(
-        description="Frame2Twin v2 — DA3 + COLMAP Digital Twin Engine",
+        description="Frame2Twin v6 — DA3 + COLMAP Digital Twin Engine",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   python build_twin.py ./images/myroom_frames
   python build_twin.py ./images/warehouse -o ./output
+  python build_twin.py ./images/myroom_frames --mesh
         """
     )
     parser.add_argument("image_dir", type=str, help="Directory containing input images")
     parser.add_argument("-o", "--output", type=str, default=config.OUTPUT_DIR,
-                        help="Output directory")
+                        help="Output directory (default: %(default)s)")
+    parser.add_argument("--mesh", action="store_true",
+                        help="Also export a triangle mesh alongside the point cloud")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Ignore existing checkpoints and run fresh")
+    parser.add_argument("--voxel-size", type=float, default=None,
+                        help="TSDF voxel size in meters (default: 0.02)")
+
     args = parser.parse_args()
 
     # Validate image directory
@@ -61,29 +93,34 @@ Examples:
         log.error(f"Image directory not found: {args.image_dir}")
         sys.exit(1)
 
+    # Apply CLI flags to config
+    if args.mesh:
+        config.EXPORT_MESH = True
+    if args.no_cache:
+        config.CHECKPOINT_COLMAP = False
+        config.CHECKPOINT_DA3 = False
+    if args.voxel_size is not None:
+        config.TSDF_VOXEL_SIZE = args.voxel_size
+        config.TSDF_TRUNCATION = args.voxel_size * 4
+        config.VOXEL_SIZE = args.voxel_size
+
     os.makedirs(args.output, exist_ok=True)
 
+    # Optimize hardware before starting
+    _optimize_torch()
+
     # Run the pipeline
+    log.info("")
+    log.info("╔" + "═" * 58 + "╗")
+    log.info("║   FRAME2TWIN v6 — Digital Twin Reconstruction Engine    ║")
+    log.info("╚" + "═" * 58 + "╝")
+
     pipeline = ReconstructionPipeline(args.image_dir, args.output)
     success = pipeline.run()
 
-    if success:
-        # Clean the final cloud
-        raw_path = os.path.join(args.output, "digital_twin_raw.ply")
-        if os.path.exists(raw_path):
-            clean_point_cloud(raw_path, args.output)
-        else:
-            log.error("Failed to find digital_twin_raw.ply for cleaning.")
-    else:
+    if not success:
         log.error("Pipeline failed. Check frame2twin.log for details.")
         sys.exit(1)
-
-    log.info("")
-    log.info("=" * 70)
-    log.info("  ALL STEPS COMPLETE")
-    log.info("=" * 70)
-    log.info("  Open 'digital_twin_cleaned.ply' to view your result.")
-    log.info("  Or view 'digital_twin_raw.ply' for the uncleaned version.")
 
 
 if __name__ == "__main__":

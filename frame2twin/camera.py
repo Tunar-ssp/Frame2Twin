@@ -9,6 +9,8 @@ aspect ratio.
 import os
 import numpy as np
 
+from .logger import log
+
 try:
     from PIL import Image as PILImage
     from PIL.ExifTags import TAGS
@@ -81,14 +83,14 @@ def estimate_intrinsics_from_folder(image_folder, target_width, target_height):
     if focal_35mm is None or focal_35mm <= 0:
         # Fallback: assume 26mm (typical phone camera)
         focal_35mm = 26.0
-        print(f"[Camera] No EXIF focal length found. Using fallback: {focal_35mm}mm")
+        log.info(f"[Camera] No EXIF focal length found. Using fallback: {focal_35mm}mm")
     else:
-        print(f"[Camera] EXIF focal length: {focal_35mm}mm (35mm equivalent)")
+        log.info(f"[Camera] EXIF focal length: {focal_35mm}mm (35mm equivalent)")
 
     fx = focal_35mm_to_pixels(focal_35mm, target_width)
     fy = fx # Assuming square pixels
     cx = target_width / 2.0
     cy = target_height / 2.0
 
-    print(f"[Camera] Computed intrinsics: fx={fx:.1f}, fy={fy:.1f}, cx={cx:.1f}, cy={cy:.1f}")
+    log.info(f"[Camera] Computed intrinsics: fx={fx:.1f}, fy={fy:.1f}, cx={cx:.1f}, cy={cy:.1f}")
     return fx, fy, cx, cy

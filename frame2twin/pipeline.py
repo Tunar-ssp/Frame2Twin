@@ -1,29 +1,31 @@
 """
-Frame2Twin v4 — Global SfM + Chunked Depth Pipeline.
+Frame2Twin v6 — Production-Grade Reconstruction Pipeline.
 
 Architecture:
-    Phase 1: COLMAP SfM   → Run ONCE on ALL images → globally consistent poses
-    Phase 2: Scale Align  → Single scale factor (COLMAP arbitrary → meters)
-    Phase 3: DA3 Depth    → Batched depth inference (VRAM-safe chunking)
-    Phase 4: TSDF Fusion  → Integrate all depth maps into one volume (chunked for RAM)
-    Phase 5: Clean+Export → Multi-pass cleaning + PLY export
+    Phase 1: Global SfM (HLOC)  → Consistent sparse geometry for all frames.
+    Phase 2: Metric Alignment   → Aligns DA3 relative depth to metric scale per-frame.
+    Phase 3: TSDF Fusion        → Fuses metric depth into a high-fidelity 3D volume.
+    Phase 4: Cleanup & Export   → Final mesh/point cloud processing and PLY production.
 
-Key insight: COLMAP doesn't use significant VRAM (only during feature extraction,
-which processes one image at a time). The VRAM bottleneck is DA3 depth inference.
-So we run COLMAP globally for correct poses, and chunk only DA3+TSDF.
-
-This eliminates the broken sub-map approach where independent COLMAP runs produced
-fragments in different coordinate systems that couldn't be stitched via ICP.
+Changes in v6:
+    - Per-phase timing instrumentation.
+    - Progress logging during long loops.
+    - O(1) name-to-id lookup for alignment.
+    - Graceful Ctrl+C with partial result flush.
+    - Optional mesh export alongside point cloud.
+    - Final summary statistics.
 """
 
 import os
 import gc
+import signal
+import time
 import numpy as np
 import open3d as o3d
 import cv2
 
-from . import config, colmap_sfm, fusion, cleaning
-from .alignment import estimate_metric_scale_from_images, apply_scale_to_poses
+from . import config
+from .alignment import build_image_point_map, align_depth_map
 from .da3_engine import DA3Engine
 from .checkpoint import CacheManager
 from .gpu import flush_vram, VRAMWatchdog
@@ -32,12 +34,11 @@ from .logger import log
 
 class ReconstructionPipeline:
     """
-    Global SfM + Chunked Depth Digital Twin Engine.
+    Production 3D Reconstruction Engine.
 
-    Unlike the sub-map approach (v3) which ran COLMAP independently on small
-    chunks (producing fragments in incompatible coordinate systems), this
-    pipeline runs COLMAP ONCE on all images to get globally consistent poses,
-    then chunks only the DA3 depth inference and TSDF fusion for VRAM safety.
+    Uses HLOC (SuperPoint + LightGlue) for robust sparse reconstruction,
+    combined with Depth Anything V3 for dense geometry. Metric scale is recovered
+    by aligning DA3's relative depth maps to the sparse SfM points for every frame.
     """
 
     def __init__(self, image_dir=None, output_dir=None):
@@ -48,57 +49,70 @@ class ReconstructionPipeline:
 
         # Scan input images
         self._image_files = self._scan_images()
-        if len(self._image_files) < 3:
-            raise ValueError(
-                f"Need at least 3 images, found {len(self._image_files)} in {self.image_dir}"
-            )
-        log.info(f"[Pipeline] Found {len(self._image_files)} images in {self.image_dir}")
 
-    def _scan_images(self):
-        """Scan and sort input images."""
-        exts = ('.jpg', '.jpeg', '.png')
-        files = sorted([
-            f for f in os.listdir(self.image_dir)
-            if f.lower().endswith(exts)
-        ])
-        return files
+        # Timing instrumentation
+        self._phase_times = {}
+
+        # Graceful shutdown flag
+        self._interrupted = False
+        self._original_sigint = None
 
     # ------------------------------------------------------------------
-    # Main Entry Point
+    # Public API
     # ------------------------------------------------------------------
 
     def run(self):
         """Execute the full reconstruction pipeline."""
-        log.info("=" * 70)
-        log.info("  FRAME2TWIN v4 — GLOBAL SfM + CHUNKED DEPTH PIPELINE")
-        log.info("=" * 70)
-        log.info(f"  Images   : {len(self._image_files)}")
-        log.info(f"  Source   : {self.image_dir}")
-        log.info(f"  Output   : {self.output_dir}")
-        log.info(f"  TSDF     : voxel={config.TSDF_VOXEL_SIZE*100:.1f}cm, "
-                 f"trunc={config.TSDF_TRUNCATION*100:.1f}cm")
-        log.info("=" * 70)
+        pipeline_start = time.perf_counter()
 
-        os.makedirs(self.output_dir, exist_ok=True)
+        if not self._image_files:
+            log.error(f"No images found in {self.image_dir}")
+            return False
+
+        log.info(f"[Pipeline] Found {len(self._image_files)} images in {self.image_dir}")
+
+        # Install graceful Ctrl+C handler
+        self._install_signal_handler()
+
+        try:
+            return self._run_phases(pipeline_start)
+        except KeyboardInterrupt:
+            log.warning("[Pipeline] Interrupted by user. Flushing partial results...")
+            return False
+        finally:
+            self._restore_signal_handler()
+
+    def _run_phases(self, pipeline_start):
+        """Internal: run all 4 phases with timing."""
 
         # ══════════════════════════════════════════════════════════
-        # PHASE 1: Global COLMAP SfM (ALL images at once)
+        # PHASE 1: Global COLMAP SfM (HLOC)
         # ══════════════════════════════════════════════════════════
         log.info("")
         log.info("═" * 60)
-        log.info("  PHASE 1: Global COLMAP SfM (all images)")
+        log.info("  PHASE 1: Global SfM (Feature Extraction & Mapping)")
         log.info("═" * 60)
 
-        poses, intrinsics_dict, sparse_points, id_to_name = self._phase1_global_colmap()
+        t0 = time.perf_counter()
+        poses, intrinsics_dict, sparse_points, id_to_name = self._phase1_global_sfm()
+        self._phase_times["Phase 1: SfM"] = time.perf_counter() - t0
+
         if not poses:
-            log.critical("[Phase 1] COLMAP produced no registered images. Aborting.")
+            log.critical("[Phase 1] SfM produced no registered images. Aborting.")
             return False
 
         registered_names = sorted(poses.keys())
         n_registered = len(registered_names)
-        log.info(f"[Phase 1] SUCCESS: {n_registered}/{len(self._image_files)} images registered.")
+        n_total = len(self._image_files)
+        reg_pct = n_registered / n_total * 100 if n_total > 0 else 0
+        log.info(f"[Phase 1] SUCCESS: {n_registered}/{n_total} images registered ({reg_pct:.1f}%)")
+        log.info(f"[Phase 1] Sparse points: {len(sparse_points):,}")
+        log.info(f"[Phase 1] Elapsed: {self._phase_times['Phase 1: SfM']:.1f}s")
 
-        # Build numpy arrays for DA3
+        if self._interrupted:
+            return False
+
+        # Build camera models
         intrinsics_o3d = o3d.camera.PinholeCameraIntrinsic(
             intrinsics_dict['width'], intrinsics_dict['height'],
             intrinsics_dict['fx'], intrinsics_dict['fy'],
@@ -111,6 +125,10 @@ class ReconstructionPipeline:
             [0, 0, 1]
         ], dtype=np.float64)
 
+        log.info(f"[Phase 1] Camera: {intrinsics_dict['width']}×{intrinsics_dict['height']}  "
+                 f"fx={intrinsics_dict['fx']:.1f}  fy={intrinsics_dict['fy']:.1f}")
+
+        # Prepare DA3 pose arrays
         extrinsics_np = np.zeros((n_registered, 4, 4), dtype=np.float64)
         for i, name in enumerate(registered_names):
             c2w = poses[name]
@@ -118,323 +136,330 @@ class ReconstructionPipeline:
 
         intrinsics_np = np.tile(K, (n_registered, 1, 1))
 
+        # Pre-build reverse lookup: name → colmap_image_id (O(1) instead of O(N))
+        name_to_colmap_id = {col_name: col_id for col_id, col_name in id_to_name.items()}
+
         # ══════════════════════════════════════════════════════════
-        # PHASE 2: Scale Alignment (COLMAP → Metric)
+        # PHASE 2: DA3 Depth Inference & Per-Frame Alignment
         # ══════════════════════════════════════════════════════════
         log.info("")
         log.info("═" * 60)
-        log.info("  PHASE 2: Scale Alignment (COLMAP → Metric)")
+        log.info(f"  PHASE 2: Metric Depth Recovery ({n_registered} frames)")
         log.info("═" * 60)
 
+        t0 = time.perf_counter()
         image_paths = [os.path.join(self.image_dir, n) for n in registered_names]
-
-        try:
-            scale = self._phase2_scale_alignment(
-                poses, sparse_points, id_to_name,
-                image_paths, extrinsics_np, intrinsics_np
-            )
-            poses = apply_scale_to_poses(poses, scale)
-            # Rebuild extrinsics with scaled poses
-            for i, name in enumerate(registered_names):
-                extrinsics_np[i] = np.linalg.inv(poses[name])
-            log.info(f"[Phase 2] Global scale factor = {scale:.4f}")
-        except Exception as e:
-            log.error(f"[Phase 2] Scale alignment failed: {e}. Using unscaled poses.",
-                      exc_info=True)
-
-        # ══════════════════════════════════════════════════════════
-        # PHASE 3: DA3 Depth Inference (batched, VRAM-safe)
-        # ══════════════════════════════════════════════════════════
-        log.info("")
-        log.info("═" * 60)
-        log.info(f"  PHASE 3: DA3 Depth ({n_registered} frames, batched)")
-        log.info("═" * 60)
-
         cache_dir = os.path.join(self.output_dir, config.CACHE_DIR_NAME)
         os.makedirs(cache_dir, exist_ok=True)
 
-        all_depths, all_confs = self._phase3_da3_depth(
-            image_paths, extrinsics_np, intrinsics_np, cache_dir
+        depths_dict, confs_dict = self._phase2_metric_depth(
+            image_paths, extrinsics_np, intrinsics_np, cache_dir,
+            sparse_points, name_to_colmap_id, registered_names, poses
         )
+        self._phase_times["Phase 2: Depth"] = time.perf_counter() - t0
 
-        if not all_depths:
-            log.critical("[Phase 3] No depth maps produced. Aborting.")
+        if not depths_dict:
+            log.critical("[Phase 2] No depth maps produced. Aborting.")
             return False
 
-        log.info(f"[Phase 3] SUCCESS: {len(all_depths)}/{n_registered} depth maps generated.")
+        log.info(f"[Phase 2] SUCCESS: {len(depths_dict)}/{n_registered} depth maps aligned")
+        log.info(f"[Phase 2] Elapsed: {self._phase_times['Phase 2: Depth']:.1f}s")
+
+        if self._interrupted:
+            return False
 
         # ══════════════════════════════════════════════════════════
-        # PHASE 4: TSDF Fusion (chunked for RAM safety)
+        # PHASE 3: TSDF Fusion
         # ══════════════════════════════════════════════════════════
         log.info("")
         log.info("═" * 60)
-        log.info("  PHASE 4: TSDF Fusion")
+        log.info("  PHASE 3: Volumetric TSDF Fusion")
         log.info("═" * 60)
 
-        pcd = self._phase4_tsdf_fusion(
-            registered_names, poses, all_depths, all_confs,
+        from . import fusion
+
+        t0 = time.perf_counter()
+        pcd, mesh = self._phase3_tsdf_fusion(
+            registered_names, poses, depths_dict, confs_dict,
             intrinsics_o3d
         )
+        self._phase_times["Phase 3: Fusion"] = time.perf_counter() - t0
 
         if pcd is None or pcd.is_empty():
-            log.critical("[Phase 4] Fusion produced empty point cloud. Aborting.")
+            log.critical("[Phase 3] TSDF fusion produced an empty point cloud. Check your poses.")
             return False
 
-        # Free depth maps
-        del all_depths, all_confs
-        gc.collect()
-        flush_vram()
+        log.info(f"[Phase 3] SUCCESS: {len(pcd.points):,} points extracted")
+        log.info(f"[Phase 3] Elapsed: {self._phase_times['Phase 3: Fusion']:.1f}s")
 
         # ══════════════════════════════════════════════════════════
-        # PHASE 5: Clean + Export
+        # PHASE 4: Final Cleanup & Export
         # ══════════════════════════════════════════════════════════
         log.info("")
         log.info("═" * 60)
-        log.info("  PHASE 5: Clean + Export")
+        log.info("  PHASE 4: Cleanup & Export")
         log.info("═" * 60)
 
-        self._phase5_export(pcd)
+        t0 = time.perf_counter()
+        self._phase4_export(pcd, mesh)
+        self._phase_times["Phase 4: Export"] = time.perf_counter() - t0
+
+        # ══════════════════════════════════════════════════════════
+        # Final Summary
+        # ══════════════════════════════════════════════════════════
+        total_time = time.perf_counter() - pipeline_start
 
         log.info("")
-        log.info("=" * 70)
+        log.info("═" * 60)
         log.info("  RECONSTRUCTION COMPLETE")
-        log.info("=" * 70)
+        log.info("═" * 60)
+        log.info(f"  Output: {os.path.join(self.output_dir, 'digital_twin.ply')}")
+        log.info(f"  Images registered: {n_registered}/{n_total} ({reg_pct:.1f}%)")
+        log.info(f"  Final point count: {len(pcd.points):,}")
+        log.info("")
+        log.info("  Timing Breakdown:")
+        for phase_name, elapsed in self._phase_times.items():
+            pct = elapsed / total_time * 100 if total_time > 0 else 0
+            log.info(f"    {phase_name:30s}  {elapsed:7.1f}s  ({pct:5.1f}%)")
+        log.info(f"    {'TOTAL':30s}  {total_time:7.1f}s")
+        log.info("═" * 60)
+
         return True
 
     # ------------------------------------------------------------------
-    # Phase 1: Global COLMAP SfM
+    # Phase 1: Global SfM
     # ------------------------------------------------------------------
 
-    def _phase1_global_colmap(self):
-        """
-        Run COLMAP SfM on ALL images at once.
+    def _phase1_global_sfm(self):
+        """Run global SfM on all images."""
+        from . import colmap_sfm
 
-        This produces globally consistent, bundle-adjusted camera poses
-        in a single coordinate system. Much more robust than running
-        COLMAP independently on small chunks.
-
-        Returns:
-            poses:          dict { image_name: 4x4 c2w }
-            intrinsics:     dict with fx, fy, cx, cy, width, height
-            sparse_points:  COLMAP triangulated 3D points
-            id_to_name:     mapping of COLMAP image_id → filename
-        """
         colmap_dir = os.path.join(self.output_dir, "colmap_workspace")
-        model_txt_dir = os.path.join(colmap_dir, "model_txt")
+        model_txt_dir = os.path.join(colmap_dir, "sparse")
 
-        # Checkpoint: reuse existing COLMAP results if available
-        if (getattr(config, "CHECKPOINT_COLMAP", False)
-                and os.path.exists(os.path.join(model_txt_dir, "cameras.txt"))
-                and os.path.exists(os.path.join(model_txt_dir, "images.txt"))):
-            log.info("[Phase 1] CHECKPOINT — reusing existing COLMAP results.")
+        # Checkpoint: reuse existing results if available
+        cameras_txt = os.path.join(model_txt_dir, "cameras.txt")
+        if config.CHECKPOINT_COLMAP and os.path.exists(cameras_txt):
+            log.info("[Phase 1] Reusing existing SfM results from cache.")
         else:
-            log.info(f"[Phase 1] Running COLMAP on ALL {len(self._image_files)} images...")
+            log.info(f"[Phase 1] Running HLOC/SfM on {len(self._image_files)} images...")
             model_txt_dir = colmap_sfm.run_colmap_sfm(
                 self.image_dir, colmap_dir
             )
 
         # Parse results
-        poses, intrinsics, sparse_points, id_to_name = (
-            colmap_sfm.parse_colmap_model(model_txt_dir)
-        )
-
-        return poses, intrinsics, sparse_points, id_to_name
+        return colmap_sfm.parse_colmap_model(model_txt_dir)
 
     # ------------------------------------------------------------------
-    # Phase 2: Scale Alignment
+    # Phase 2: Metric Depth Recovery
     # ------------------------------------------------------------------
 
-    def _phase2_scale_alignment(self, poses, sparse_points, id_to_name,
-                                 image_paths, extrinsics_np, intrinsics_np):
-        """Compute and return the global COLMAP → metric scale factor."""
-        engine = DA3Engine()
-        try:
-            engine.start()
-            scale = estimate_metric_scale_from_images(
-                poses, sparse_points, id_to_name,
-                image_paths, engine, extrinsics_np, intrinsics_np
-            )
-            return scale
-        finally:
-            engine.stop()
-            flush_vram()
-
-    # ------------------------------------------------------------------
-    # Phase 3: DA3 Depth Inference
-    # ------------------------------------------------------------------
-
-    def _phase3_da3_depth(self, image_paths, extrinsics_np, intrinsics_np, cache_dir):
+    def _phase2_metric_depth(self, image_paths, extrinsics_np, intrinsics_np, cache_dir,
+                            sparse_points, name_to_colmap_id, registered_names, poses):
         """
-        Run DA3 batched depth inference on all registered images.
-
-        The DA3Engine handles VRAM management internally with:
-          - Sliding window batches
-          - Automatic batch-size halving on OOM
-          - Overlap between batches for depth continuity
+        Run DA3 and align each frame to metric scale.
+        Returns dictionaries of {index: array}.
         """
         engine = DA3Engine()
         try:
             engine.start()
+            # depths and confs are dictionaries: {int_index: array}
             depths, confs = engine.infer_batched(
                 image_paths, extrinsics_np, intrinsics_np,
                 cache_dir=cache_dir
             )
-            return depths, confs
+
+            if not depths:
+                return {}, {}
+
+            log.info("[Phase 2] Aligning relative depth maps to sparse point cloud...")
+            image_to_points = build_image_point_map(sparse_points)
+            aligned_depths = {}
+            align_stats = {"aligned": 0, "fallback": 0, "skipped": 0}
+
+            n = len(registered_names)
+            for i in range(n):
+                if i not in depths:
+                    align_stats["skipped"] += 1
+                    continue
+
+                name = registered_names[i]
+                d_raw = depths[i]
+
+                # O(1) lookup instead of O(N) linear scan
+                img_id = name_to_colmap_id.get(name)
+
+                pts = image_to_points.get(img_id) if img_id is not None else None
+                pose = poses[name]
+                K = intrinsics_np[i]
+
+                # Perform alignment
+                aligned_d, s, t = align_depth_map(d_raw, pts, pose, K)
+                aligned_depths[i] = aligned_d
+
+                if s != 1.0 or t != 0.0:
+                    align_stats["aligned"] += 1
+                else:
+                    align_stats["fallback"] += 1
+
+                # Progress logging
+                if (i + 1) % 50 == 0 or i == n - 1:
+                    log.info(f"[Phase 2] Alignment progress: {i + 1}/{n} frames")
+
+            log.info(f"[Phase 2] Alignment stats: {align_stats['aligned']} aligned, "
+                     f"{align_stats['fallback']} fallback (no sparse points), "
+                     f"{align_stats['skipped']} skipped")
+
+            return aligned_depths, confs
         finally:
             engine.stop()
             flush_vram()
 
     # ------------------------------------------------------------------
-    # Phase 4: TSDF Fusion
+    # Phase 3: TSDF Fusion
     # ------------------------------------------------------------------
 
-    def _phase4_tsdf_fusion(self, registered_names, poses, all_depths, all_confs,
+    def _phase3_tsdf_fusion(self, registered_names, poses, depths_dict, confs_dict,
                              intrinsics_o3d):
-        """
-        Fuse all depth maps into a single TSDF volume.
+        """Fuse aligned depth maps into a volumetric TSDF model."""
+        from . import fusion
 
-        Since all poses are in the same global coordinate system (from the
-        single COLMAP run), we can integrate everything into one volume
-        without any ICP stitching.
-
-        For RAM safety, we chunk the integration and extract partial point
-        clouds every CHUNK_SIZE frames, then merge at the end.
-        """
-        chunk_size = getattr(config, 'CHUNK_SIZE', 50)
-        n = len(registered_names)
-
-        chunk_pcds = []
         builder = fusion.TSDFVolumeBuilder()
-        integrated = 0
-        chunk_integrated = 0
+        n_to_integrate = len(depths_dict)
+        log.info(f"[Phase 3] Integrating {n_to_integrate} depth maps...")
 
+        integrated = 0
+        failed = 0
         for i, name in enumerate(registered_names):
-            if i not in all_depths:
+            if self._interrupted:
+                log.warning("[Phase 3] Interrupted. Extracting partial result...")
+                break
+
+            if i not in depths_dict:
                 continue
 
             pose_c2w = poses.get(name)
             if pose_c2w is None:
+                log.warning(f"[Phase 3] No pose for {name}, skipping")
+                failed += 1
                 continue
 
-            depth_map = all_depths[i]
-            conf_map = all_confs.get(i)
+            depth_map = depths_dict[i]
+            conf_map = confs_dict.get(i)
 
             # Load RGB
             img_path = os.path.join(self.image_dir, name)
+            rgb = cv2.imread(img_path)
+            if rgb is None:
+                log.warning(f"[Phase 3] Failed to load {img_path}")
+                failed += 1
+                continue
+            rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+
+            # Resize RGB to match depth map dimensions if needed
+            dh, dw = depth_map.shape[:2]
+            rh, rw = rgb.shape[:2]
+            if (rh, rw) != (dh, dw):
+                rgb = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_LINEAR)
+
+            # Integrate
             try:
-                rgb = cv2.imread(img_path)
-                if rgb is None:
-                    continue
-                rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+                builder.integrate(rgb, depth_map, intrinsics_o3d, pose_c2w, confidence=conf_map)
+                integrated += 1
             except Exception as e:
-                log.error(f"[Phase 4] Failed to load {name}: {e}")
+                log.warning(f"[Phase 3] Integration failed for {name}: {e}")
+                failed += 1
                 continue
 
-            # Resize depth/conf to match RGB if needed
-            h_rgb, w_rgb = rgb.shape[:2]
-            h_d, w_d = depth_map.shape[:2]
-            if (h_rgb, w_rgb) != (h_d, w_d):
-                depth_map = cv2.resize(depth_map, (w_rgb, h_rgb),
-                                       interpolation=cv2.INTER_LINEAR)
-                if conf_map is not None:
-                    conf_map = cv2.resize(conf_map, (w_rgb, h_rgb),
-                                          interpolation=cv2.INTER_LINEAR)
+            # Progress logging
+            if integrated % 25 == 0 or integrated == n_to_integrate:
+                log.info(f"[Phase 3] Integrated {integrated}/{n_to_integrate} frames")
 
-            # Rescale intrinsics if needed
-            if intrinsics_o3d.width != w_rgb:
-                s = w_rgb / intrinsics_o3d.width
-                scaled_intr = o3d.camera.PinholeCameraIntrinsic(
-                    w_rgb, h_rgb,
-                    intrinsics_o3d.intrinsic_matrix[0, 0] * s,
-                    intrinsics_o3d.intrinsic_matrix[1, 1] * s,
-                    intrinsics_o3d.intrinsic_matrix[0, 2] * s,
-                    intrinsics_o3d.intrinsic_matrix[1, 2] * s,
-                )
-            else:
-                scaled_intr = intrinsics_o3d
+        if failed > 0:
+            log.warning(f"[Phase 3] {failed} frames failed integration")
 
+        log.info(f"[Phase 3] Successfully integrated {integrated} frames")
+
+        # Extract point cloud
+        pcd = builder.extract_point_cloud()
+
+        # Optionally extract mesh
+        mesh = None
+        if config.EXPORT_MESH:
             try:
-                builder.integrate(rgb, depth_map, scaled_intr, pose_c2w,
-                                  confidence=conf_map)
-                integrated += 1
-                chunk_integrated += 1
+                mesh = builder.extract_mesh()
             except Exception as e:
-                log.warning(f"[Phase 4] Integration failed for {name}: {e}")
+                log.warning(f"[Phase 3] Mesh extraction failed: {e}")
 
-            # Periodic VRAM cleanup
-            if integrated % config.VRAM_FLUSH_INTERVAL == 0:
-                self.watchdog.check_and_clean()
-
-            # Chunk extraction for RAM safety
-            if chunk_integrated >= chunk_size and i < n - 1:
-                log.info(f"[Phase 4] Chunk complete ({chunk_integrated} frames). "
-                         f"Extracting partial cloud...")
-                chunk_pcd = builder.extract_point_cloud()
-                if not chunk_pcd.is_empty():
-                    # Downsample chunk to save RAM
-                    chunk_pcd = chunk_pcd.voxel_down_sample(
-                        voxel_size=config.DOWNSAMPLE_VOXEL_SIZE
-                    )
-                    chunk_pcds.append(chunk_pcd)
-                    log.info(f"[Phase 4] Chunk: {len(chunk_pcd.points):,} points")
-                builder.reset()
-                chunk_integrated = 0
-
-        if integrated == 0:
-            log.error("[Phase 4] No frames integrated.")
-            return None
-
-        # Extract final chunk
-        final_pcd = builder.extract_point_cloud()
-        if not final_pcd.is_empty():
-            chunk_pcds.append(final_pcd)
-            log.info(f"[Phase 4] Final chunk: {len(final_pcd.points):,} points")
-
-        del builder
-        gc.collect()
-
-        # Merge all chunks
-        if not chunk_pcds:
-            log.error("[Phase 4] All TSDF chunks were empty.")
-            return None
-
-        if len(chunk_pcds) == 1:
-            merged = chunk_pcds[0]
-        else:
-            log.info(f"[Phase 4] Merging {len(chunk_pcds)} chunks...")
-            merged = o3d.geometry.PointCloud()
-            for cp in chunk_pcds:
-                merged += cp
-            del chunk_pcds
-
-        log.info(f"[Phase 4] TSDF fusion complete: {len(merged.points):,} points "
-                 f"from {integrated} frames.")
-        return merged
+        return pcd, mesh
 
     # ------------------------------------------------------------------
-    # Phase 5: Clean + Export
+    # Phase 4: Final Cleanup & Export
     # ------------------------------------------------------------------
 
-    def _phase5_export(self, pcd):
-        """Clean and export the final digital twin."""
-        log.info(f"[Phase 5] Raw point cloud: {len(pcd.points):,} points")
+    def _phase4_export(self, pcd, mesh=None):
+        """Clean the point cloud and export to PLY."""
+        from . import cleaning
 
-        # Clean
-        log.info("[Phase 5] Running multi-pass cleaning pipeline...")
+        log.info("[Phase 4] Cleaning and denoising point cloud...")
+        initial_count = len(pcd.points)
+
+        # 1. Multi-pass cleaning
         pcd = cleaning.clean_pcd(pcd)
 
-        # Save raw (post-clean)
-        raw_path = os.path.join(self.output_dir, "digital_twin_raw.ply")
-        o3d.io.write_point_cloud(raw_path, pcd)
-        log.info(f"[Phase 5] Raw twin saved → {raw_path}")
+        # 2. Downsample for efficiency
+        pcd = pcd.voxel_down_sample(config.DOWNSAMPLE_VOXEL_SIZE)
 
-        # Final downsample
-        final_pcd = pcd.voxel_down_sample(voxel_size=config.DOWNSAMPLE_VOXEL_SIZE)
-        final_path = os.path.join(self.output_dir, "digital_twin_final.ply")
-        o3d.io.write_point_cloud(final_path, final_pcd)
-        log.info(f"[Phase 5] Final twin: {len(final_pcd.points):,} points → {final_path}")
+        final_count = len(pcd.points)
+        log.info(f"[Phase 4] Point cloud: {initial_count:,} → {final_count:,} after cleaning")
 
-        del pcd, final_pcd
-        gc.collect()
+        # 3. Export point cloud
+        out_path = os.path.join(self.output_dir, "digital_twin.ply")
+        o3d.io.write_point_cloud(out_path, pcd)
+        file_size_mb = os.path.getsize(out_path) / (1024 * 1024)
+        log.info(f"[Phase 4] Exported point cloud: {out_path} ({file_size_mb:.1f} MB)")
 
-        log.info("[Phase 5] Export complete.")
+        # 4. Optional mesh export
+        if mesh is not None and len(mesh.triangles) > 0:
+            mesh_path = os.path.join(self.output_dir, f"digital_twin_mesh.{config.EXPORT_FORMAT}")
+            from . import export as export_mod
+            export_mod.export_mesh(mesh, mesh_path)
+            log.info(f"[Phase 4] Exported mesh: {mesh_path}")
+
+    # ------------------------------------------------------------------
+    # Signal Handling
+    # ------------------------------------------------------------------
+
+    def _install_signal_handler(self):
+        """Install graceful Ctrl+C handler."""
+        self._original_sigint = signal.getsignal(signal.SIGINT)
+
+        def _handler(signum, frame):
+            if self._interrupted:
+                # Second Ctrl+C = force exit
+                log.warning("[Pipeline] Force-quit requested.")
+                raise KeyboardInterrupt
+            log.warning("[Pipeline] Ctrl+C received. Will finish current phase and exit cleanly.")
+            self._interrupted = True
+
+        signal.signal(signal.SIGINT, _handler)
+
+    def _restore_signal_handler(self):
+        """Restore original signal handler."""
+        if self._original_sigint is not None:
+            signal.signal(signal.SIGINT, self._original_sigint)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _scan_images(self):
+        """Scan image directory for valid frames."""
+        if not os.path.exists(self.image_dir):
+            log.error(f"[Pipeline] Image directory does not exist: {self.image_dir}")
+            return []
+        exts = ('.jpg', '.jpeg', '.png')
+        files = sorted([f for f in os.listdir(self.image_dir) if f.lower().endswith(exts)])
+        if not files:
+            log.error(f"[Pipeline] No images found in {self.image_dir}")
+        return files

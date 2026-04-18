@@ -1,210 +1,134 @@
 """
-COLMAP ↔ Metric Scale Alignment.
+Per-Frame Metric Alignment.
 
-COLMAP produces camera poses in an arbitrary coordinate system where
-1 unit ≠ 1 meter. DA3 produces depth in real-world meters. This module
-bridges the two by computing and applying a scale factor.
+DA3 produces *relative* depth maps, meaning both scale and offset (shift)
+vary significantly between frames. Applying a single global scale factor
+to the camera poses breaks geometry entirely.
 
-Algorithm:
-  1. Pick N sample frames from the sub-map
-  2. Run a quick DA3 inference to get metric depth maps
-  3. Project COLMAP sparse 3D points into each camera's Z-space
-  4. Compute ratio: z_metric / z_colmap for each projection
-  5. Return the robust median of all ratios as the scale factor
-  6. Apply scale to all COLMAP poses (translation component only)
+This module computes a unique scale (s) and shift (t) for *every* frame
+by solving a least-squares fit against the COLMAP sparse 3D point cloud
+projected into the image: d_metric = s * d_da3 + t
 """
 
-import os
 import numpy as np
+from sklearn.linear_model import RANSACRegressor
 from . import config
 from .logger import log
 
-
-def estimate_metric_scale_from_images(poses, sparse_points, id_to_name,
-                                       image_paths, da3_engine, extrinsics_np,
-                                       intrinsics_np, sample_count=None):
+def build_image_point_map(sparse_points):
     """
-    Compute the scale factor to align COLMAP arbitrary units to real meters.
-
-    This runs DA3 on a small sample of frames to get metric depth, then
-    compares against COLMAP's triangulated 3D point depths.
-
+    Invert the COLMAP sparse point track dictionary.
+    
     Args:
-        poses:          dict { image_name: 4x4 c2w numpy array }
-        sparse_points:  dict from parse_colmap_model (point_id -> {xyz, track})
-        id_to_name:     dict mapping COLMAP image_id -> filename
-        image_paths:    list of absolute paths to images (sorted, same order as poses)
-        da3_engine:     Started DA3Engine instance
-        extrinsics_np:  np.ndarray (N, 4, 4) world-to-camera transforms
-        intrinsics_np:  np.ndarray (N, 3, 3) camera intrinsic matrices
-        sample_count:   Number of frames to sample for scale estimation
-
+        sparse_points: dict { point_id: {'xyz': np.array(3), 'track': [(img_id, pt2d_idx), ...]} }
+        
     Returns:
-        float: scale factor (multiply COLMAP translations by this)
+        dict: { img_id: list of np.array(3) world coordinates }
     """
-    if not sparse_points or not id_to_name:
-        log.warning("[Scale] Insufficient data for scale estimation. Defaulting to 1.0.")
-        return 1.0
+    image_to_points = {}
+    for pid, data in sparse_points.items():
+        xyz = data['xyz']
+        for img_id, _ in data['track']:
+            if img_id not in image_to_points:
+                image_to_points[img_id] = []
+            image_to_points[img_id].append(xyz)
+    
+    # Convert lists to numpy arrays for faster projection
+    for img_id in image_to_points:
+        image_to_points[img_id] = np.array(image_to_points[img_id])
+        
+    return image_to_points
 
-    if sample_count is None:
-        sample_count = getattr(config, 'SCALE_SAMPLE_FRAMES', 5)
 
-    # Build name -> index mapping
-    registered_names = sorted(poses.keys())
-    name_to_idx = {name: i for i, name in enumerate(registered_names)}
-
-    # Pick evenly-spaced sample frames
-    n = len(registered_names)
-    if n <= sample_count:
-        sample_indices = list(range(n))
-    else:
-        sample_indices = np.linspace(0, n - 1, sample_count, dtype=int).tolist()
-
-    log.info(f"[Scale] Sampling {len(sample_indices)} frames for scale estimation...")
-
-    # Run quick DA3 on sample frames
-    sample_paths = [image_paths[i] for i in sample_indices]
-    sample_exts = extrinsics_np[sample_indices]
-    sample_ixts = intrinsics_np[sample_indices]
-
+def align_depth_map(depth_map, world_points, pose, K):
+    """
+    Align a DA3 relative depth map to metric space using COLMAP sparse points.
+    Solves: d_metric = scale * d_da3 + shift
+    
+    Args:
+        depth_map:    np.ndarray (H, W) relative depth map from DA3
+        world_points: np.ndarray (N, 3) COLMAP 3D points visible in this image
+        pose:         np.ndarray (4, 4) c2w pose
+        K:            np.ndarray (3, 3) intrinsic matrix
+        
+    Returns:
+        aligned_depth: np.ndarray (H, W) metric depth map
+        scale: float
+        shift: float
+    """
+    if world_points is None or len(world_points) < 10:
+        log.warning(f"[Align] Insufficient sparse points ({len(world_points) if world_points is not None else 0}). Returning raw depth.")
+        return depth_map, 1.0, 0.0
+        
+    # 1. Project world points into camera space
+    # pose is c2w, so w2c is inv(pose)
+    R_w2c = pose[:3, :3].T
+    t_w2c = -R_w2c @ pose[:3, 3]
+    
+    pts_cam = (R_w2c @ world_points.T).T + t_w2c  # (N, 3)
+    
+    # 2. Extract valid depths (z > 0)
+    z_colmap = pts_cam[:, 2]
+    valid_mask = z_colmap > 0.1
+    pts_cam = pts_cam[valid_mask]
+    z_colmap = z_colmap[valid_mask]
+    
+    if len(z_colmap) < 10:
+        return depth_map, 1.0, 0.0
+        
+    # 3. Project to 2D image coordinates
+    fx, fy = K[0, 0], K[1, 1]
+    cx, cy = K[0, 2], K[1, 2]
+    
+    u = (pts_cam[:, 0] * fx / z_colmap) + cx
+    v = (pts_cam[:, 1] * fy / z_colmap) + cy
+    
+    u = np.round(u).astype(int)
+    v = np.round(v).astype(int)
+    
+    h, w = depth_map.shape
+    in_bounds = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    
+    u = u[in_bounds]
+    v = v[in_bounds]
+    z_colmap = z_colmap[in_bounds]
+    
+    if len(z_colmap) < 10:
+        return depth_map, 1.0, 0.0
+        
+    # 4. Extract DA3 relative depth values at these pixels
+    z_da3 = depth_map[v, u]
+    
+    # Filter out extreme DA3 outliers (e.g. sky or invalid regions)
+    valid_da3 = (z_da3 > 1e-3) & (z_da3 < np.percentile(z_da3, 99))
+    z_da3 = z_da3[valid_da3].reshape(-1, 1)
+    z_colmap = z_colmap[valid_da3]
+    
+    if len(z_da3) < 10:
+        return depth_map, 1.0, 0.0
+        
+    # 5. RANSAC to solve for scale and shift
     try:
-        sample_depths, _ = da3_engine.infer_sample(sample_paths, sample_exts, sample_ixts)
+        ransac = RANSACRegressor(random_state=42)
+        ransac.fit(z_da3, z_colmap)
+        scale = float(ransac.estimator_.coef_[0])
+        shift = float(ransac.estimator_.intercept_)
+        
+        # Prevent degenerate negative scales
+        if scale <= 0:
+            log.warning(f"[Align] Negative scale {scale:.4f} found. Falling back to median ratio.")
+            scale = float(np.median(z_colmap / (z_da3.flatten() + 1e-6)))
+            shift = 0.0
+            
     except Exception as e:
-        log.error(f"[Scale] DA3 sample inference failed: {e}. Defaulting scale to 1.0.")
-        return 1.0
+        log.warning(f"[Align] RANSAC failed: {e}. Falling back to median ratio.")
+        scale = float(np.median(z_colmap / (z_da3.flatten() + 1e-6)))
+        shift = 0.0
 
-    if not sample_depths:
-        log.warning("[Scale] No depth maps from sample inference. Defaulting to 1.0.")
-        return 1.0
-
-    # Map sample index -> global frame info
-    sample_map = {}  # sample_local_idx -> (global_name, global_idx)
-    for local_i, global_i in enumerate(sample_indices):
-        name = registered_names[global_i]
-        sample_map[local_i] = (name, global_i)
-
-    # Compute ratios by projecting COLMAP 3D points into sample cameras
-    ratios = []
-    point_keys = list(sparse_points.keys())
-    np.random.shuffle(point_keys)
-    sample_limit = min(2000, len(point_keys))
-
-    for pid in point_keys[:sample_limit]:
-        pt = sparse_points[pid]
-
-        for img_id, pt2d_idx in pt['track'][:1]:
-            name = id_to_name.get(img_id)
-            if name is None or name not in name_to_idx:
-                continue
-
-            global_idx = name_to_idx[name]
-
-            # Check if this frame is one of our samples
-            local_idx = None
-            for li, gi in enumerate(sample_indices):
-                if gi == global_idx:
-                    local_idx = li
-                    break
-
-            if local_idx is None or local_idx not in sample_depths:
-                continue
-
-            pose = poses[name]
-            d_map = sample_depths[local_idx]
-
-            # Project COLMAP 3D point into camera Z-space
-            T_w2c = np.linalg.inv(pose)
-            pt_cam = T_w2c[:3, :3] @ pt['xyz'] + T_w2c[:3, 3]
-            z_colmap = pt_cam[2]
-
-            if z_colmap <= 0.1:
-                continue
-
-            # Project to 2D image coordinates to find the corresponding depth pixel
-            K = sample_ixts[local_idx]
-            u = int((pt_cam[0] * K[0, 0] / z_colmap) + K[0, 2])
-            v = int((pt_cam[1] * K[1, 1] / z_colmap) + K[1, 2])
-
-            h, w = d_map.shape
-            if v < 0 or v >= h or u < 0 or u >= w:
-                continue
-
-            # Sample a small 3x3 patch around the projected point for robustness
-            v_start, v_end = max(0, v - 1), min(h, v + 2)
-            u_start, u_end = max(0, u - 1), min(w, u + 2)
-            patch = d_map[v_start:v_end, u_start:u_end]
-
-            valid_depth = patch[(patch > config.NEAR) & (patch < config.FAR)]
-            if len(valid_depth) == 0:
-                continue
-
-            z_metric = float(np.median(valid_depth))
-            ratios.append(z_metric / z_colmap)
-
-    if not ratios:
-        log.warning("[Scale] No valid ratio samples. Defaulting scale to 1.0.")
-        return 1.0
-
-    # Robust median with outlier rejection (IQR filter)
-    ratios = np.array(ratios)
-    q1, q3 = np.percentile(ratios, [25, 75])
-    iqr = q3 - q1
-    mask = (ratios >= q1 - 1.5 * iqr) & (ratios <= q3 + 1.5 * iqr)
-    filtered = ratios[mask]
-
-    if len(filtered) < 3:
-        scale_factor = float(np.median(ratios))
-    else:
-        scale_factor = float(np.median(filtered))
-
-    log.info(f"[Scale] Computed scale factor: {scale_factor:.4f} "
-             f"(from {len(filtered)}/{len(ratios)} inlier samples)")
-    return scale_factor
-
-
-def apply_scale_to_poses(poses, scale_factor):
-    """
-    Scale the translation component of all camera-to-world poses.
-
-    COLMAP poses have arbitrary translation scale. Multiplying the
-    translation by scale_factor converts them to metric (meters).
-
-    Args:
-        poses:        dict { image_name: 4x4 c2w numpy array }
-        scale_factor: float — multiply translations by this
-
-    Returns:
-        dict { image_name: 4x4 c2w numpy array } — scaled poses
-    """
-    if abs(scale_factor - 1.0) < 1e-6:
-        log.info("[Scale] Scale factor ~1.0, no adjustment needed.")
-        return poses
-
-    scaled_poses = {}
-    for name, pose in poses.items():
-        scaled = pose.copy()
-        scaled[:3, 3] *= scale_factor  # Scale translation only
-        scaled_poses[name] = scaled
-
-    log.info(f"[Scale] Applied scale {scale_factor:.4f} to {len(scaled_poses)} poses.")
-    return scaled_poses
-
-
-def apply_scale_to_sparse_points(sparse_points, scale_factor):
-    """
-    Scale the 3D coordinates of COLMAP sparse points to metric.
-
-    Args:
-        sparse_points: dict { point_id: {'xyz': np.array(3), 'track': [...]} }
-        scale_factor:  float
-
-    Returns:
-        dict — same structure with scaled xyz
-    """
-    if abs(scale_factor - 1.0) < 1e-6:
-        return sparse_points
-
-    for pid in sparse_points:
-        sparse_points[pid]['xyz'] = sparse_points[pid]['xyz'] * scale_factor
-
-    return sparse_points
+    # 6. Apply to entire depth map
+    aligned_depth = depth_map * scale + shift
+    
+    # Clamp to configured metric bounds
+    aligned_depth = np.clip(aligned_depth, config.NEAR, config.FAR)
+    
+    return aligned_depth, scale, shift

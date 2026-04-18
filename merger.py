@@ -32,7 +32,7 @@ def process_files(root, files, base_dir, outfile):
 
 if __name__ == "__main__":
     # 1. Define the folder you want to scan
-    folder_to_scan = "test_pipeline"
+    folder_to_scan = "frame2twin"
     
     # 2. Pass 'folder_to_scan' as the target_path
     # Set recursive=False to only get files inside 'test-pipeline'

@@ -62,7 +62,7 @@ def _run_colmap(command, args, log_prefix="COLMAP"):
         raise RuntimeError(f"COLMAP {command} error: {e}")
 
 
-def run_colmap_sfm(image_dir, workspace_dir, max_image_dim=None):
+def run_colmap_sfm(image_dir, workspace_dir, max_image_dim=None, image_list_path=None):
     """
     Run the full COLMAP SfM pipeline on a directory of images.
 
@@ -104,20 +104,26 @@ def run_colmap_sfm(image_dir, workspace_dir, max_image_dim=None):
         "--database_path", db_path,
         "--image_path", image_dir,
         "--ImageReader.single_camera", "1",
-        "--ImageReader.camera_model", "OPENCV",  # More robust for phone/drone distortion
+        "--ImageReader.camera_model", "PINHOLE",  
+        "--ImageReader.default_focal_length_factor", "0.8", # Force sane prior (~64 deg FOV)
         "--SiftExtraction.max_image_size", str(max_image_dim),
         "--SiftExtraction.max_num_features", "8192",
         "--SiftExtraction.estimate_affine_shape", "1", # More robust features
         "--SiftExtraction.domain_size_pooling", "1",
     ]
+    if image_list_path is not None:
+        fe_args += ["--image_list_path", image_list_path]
+        
     if config.COLMAP_USE_GPU:
         fe_args += ["--SiftExtraction.use_gpu", "1"]
     
     _run_colmap("feature_extractor", fe_args, "COLMAP-FE")
 
     # ---- Step 2: Feature Matching ----
+    # For sequential drone/video footage, sequential_matcher is O(n) vs O(n²)
     if config.COLMAP_MATCHER == "auto":
-        matcher = "sequential_matcher" if num_images > config.SEQUENTIAL_MATCHER_THRESHOLD else "exhaustive_matcher"
+        # Auto-detect: use sequential for >50 images, exhaustive for small sets
+        matcher = "sequential_matcher" if num_images > 50 else "exhaustive_matcher"
     else:
         matcher = config.COLMAP_MATCHER
 
@@ -131,11 +137,29 @@ def run_colmap_sfm(image_dir, workspace_dir, max_image_dim=None):
         ]
 
     if matcher == "sequential_matcher":
+        seq_overlap = getattr(config, 'SEQUENTIAL_MATCHER_OVERLAP', 15)
         match_args += [
-            "--SequentialMatching.overlap", "20",       # More overlap for safety
-            "--SequentialMatching.loop_detection", "1", # Enable loop detection
-            "--SequentialMatching.vocab_tree_path", "", # Use default if not provided
+            "--SequentialMatching.overlap", str(seq_overlap),
         ]
+        # Only enable loop detection if vocab tree exists
+        vocab_tree_candidates = [
+            "/usr/share/colmap/vocab_tree_flickr100K_words32K.bin",
+            "/usr/local/share/colmap/vocab_tree_flickr100K_words32K.bin",
+            os.path.join(os.path.expanduser("~"), "vocab_tree.bin"),
+        ]
+        vocab_tree_path = None
+        for vt in vocab_tree_candidates:
+            if os.path.exists(vt):
+                vocab_tree_path = vt
+                break
+        if vocab_tree_path:
+            match_args += [
+                "--SequentialMatching.loop_detection", "1",
+                "--SequentialMatching.vocab_tree_path", vocab_tree_path,
+            ]
+            log.info(f"[COLMAP] Loop detection enabled with vocab tree: {vocab_tree_path}")
+        else:
+            log.info("[COLMAP] No vocab tree found — loop detection disabled.")
     elif matcher == "exhaustive_matcher":
         match_args += [
             "--ExhaustiveMatching.block_size", "100",
@@ -154,7 +178,7 @@ def run_colmap_sfm(image_dir, workspace_dir, max_image_dim=None):
         "--Mapper.ba_refine_focal_length", "1",        # Auto-calibrate focal length
         "--Mapper.ba_refine_extra_params", "1",        # Refine distortion
         "--Mapper.num_threads", str(config.COLMAP_NUM_THREADS),
-        "--Mapper.min_num_matches", "15",              # Slightly more relaxed to register more
+        "--Mapper.min_num_matches", "8",              # Relaxed to register more images
     ], "COLMAP-Map")
 
     # Find the model directory (COLMAP creates 0/, 1/, etc. — take the largest)

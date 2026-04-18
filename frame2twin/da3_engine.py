@@ -10,6 +10,7 @@ Key design decisions:
   - Pose-conditioned mode: feeds COLMAP extrinsics/intrinsics into DA3
     so the transformer cross-attends across views for geometric consistency.
   - Explicit VRAM cleanup between batches.
+  - OOM auto-recovery: halves batch size on CUDA OOM instead of permanent failure.
 """
 
 import os
@@ -23,7 +24,7 @@ from . import config
 
 class DA3Engine:
     """
-    Memory-safe, batched DA3 inference engine.
+    Memory-safe, batched DA3 inference engine with OOM auto-recovery.
 
     Usage:
         engine = DA3Engine()
@@ -53,7 +54,7 @@ class DA3Engine:
 
         # Use local weights path if provided, otherwise fallback to name
         weights_path = os.path.join(config.BASE_DIR, "../Depth-Anything-3/da3_streaming/weights")
-        
+
         try:
             self.model = DepthAnything3.from_pretrained(weights_path)
             log.info(f"[DA3] Model loaded from {weights_path}")
@@ -74,10 +75,113 @@ class DA3Engine:
             gc.collect()
             log.info("[DA3] Engine shut down, VRAM released.")
 
+    def _infer_single_batch(self, batch_imgs, batch_exts, batch_ixts, process_res):
+        """
+        Run inference on a single batch. Separated out so OOM recovery
+        can retry with smaller batch sizes.
+
+        Returns:
+            prediction object with .depth and optionally .conf attributes.
+        """
+        return self.model.inference(
+            image=batch_imgs,
+            extrinsics=batch_exts,
+            intrinsics=batch_ixts,
+            align_to_input_ext_scale=True,
+            process_res=process_res,
+        )
+
+    def _infer_with_oom_recovery(self, batch_imgs, batch_exts, batch_ixts,
+                                  process_res, min_batch_size=None):
+        """
+        Run inference with automatic batch-size halving on CUDA OOM.
+
+        Instead of permanently dropping a batch on OOM, this function:
+          1. Catches the OOM error
+          2. Halves the batch size
+          3. Flushes VRAM
+          4. Retries with smaller sub-batches
+          5. Repeats until min_batch_size is reached
+
+        Returns:
+            List of (depth_array, conf_array) tuples, one per input image.
+        """
+        if min_batch_size is None:
+            min_batch_size = getattr(config, 'DA3_MIN_BATCH_SIZE', 1)
+
+        n = len(batch_imgs)
+        current_batch_size = n
+
+        while current_batch_size >= min_batch_size:
+            results = []
+            success = True
+
+            for sub_start in range(0, n, current_batch_size):
+                sub_end = min(sub_start + current_batch_size, n)
+                sub_imgs = batch_imgs[sub_start:sub_end]
+                sub_exts = batch_exts[sub_start:sub_end]
+                sub_ixts = batch_ixts[sub_start:sub_end]
+
+                # Need at least 2 images for DA3 pose-conditioning
+                if len(sub_imgs) < 2 and sub_start > 0:
+                    # Extend to include one from previous
+                    sub_start_adj = max(0, sub_start - 1)
+                    sub_imgs = batch_imgs[sub_start_adj:sub_end]
+                    sub_exts = batch_exts[sub_start_adj:sub_end]
+                    sub_ixts = batch_ixts[sub_start_adj:sub_end]
+                    offset = sub_start - sub_start_adj
+                else:
+                    offset = 0
+
+                try:
+                    prediction = self._infer_single_batch(
+                        sub_imgs, sub_exts, sub_ixts, process_res
+                    )
+
+                    sub_depths = prediction.depth
+                    sub_confs = (prediction.conf
+                                 if hasattr(prediction, 'conf') and prediction.conf is not None
+                                 else None)
+
+                    for i in range(offset, len(sub_imgs)):
+                        depth_i = sub_depths[i]
+                        if sub_confs is not None:
+                            conf_i = sub_confs[i]
+                        else:
+                            conf_i = np.ones_like(depth_i, dtype=np.float32)
+                        results.append((depth_i, conf_i))
+
+                    del prediction
+                    torch.cuda.empty_cache()
+
+                except torch.cuda.OutOfMemoryError:
+                    # OOM — halve and retry the ENTIRE batch from scratch
+                    new_size = max(min_batch_size, current_batch_size // 2)
+                    log.warning(
+                        f"[DA3] CUDA OOM with batch_size={current_batch_size}. "
+                        f"Halving to {new_size} and retrying..."
+                    )
+                    torch.cuda.empty_cache()
+                    gc.collect()
+                    current_batch_size = new_size
+                    success = False
+                    break
+
+            if success:
+                return results
+
+        # If we get here, even min_batch_size failed
+        log.error(
+            f"[DA3] FATAL: OOM even with batch_size={min_batch_size}. "
+            f"Reduce DA3_PROCESS_RES (currently {process_res}) or free GPU memory."
+        )
+        return None
+
     def infer_batched(self, image_paths, extrinsics, intrinsics,
-                      batch_size=None, overlap=None):
+                      batch_size=None, overlap=None, cache_dir=None):
         """
         Process images in overlapping batches with pose conditioning.
+        Features OOM auto-recovery: halves batch size instead of permanent failure.
 
         Args:
             image_paths: List of absolute paths to images (sorted, matching pose order).
@@ -85,6 +189,7 @@ class DA3Engine:
             intrinsics:  np.ndarray (N, 3, 3) — camera intrinsic matrices.
             batch_size:  Images per batch (default from config).
             overlap:     Overlap between consecutive batches (default from config).
+            cache_dir:   Path to cache directory for saving/resuming batch npz files.
 
         Returns:
             depths: dict { index: np.ndarray (H, W) } — metric depth maps.
@@ -119,7 +224,6 @@ class DA3Engine:
             end = min(start + batch_size, n)
             # Don't process a tiny leftover batch smaller than 2 images
             if end - start < 2 and start > 0:
-                # Extend the previous batch instead
                 end = n
                 start = max(0, end - batch_size)
 
@@ -131,27 +235,41 @@ class DA3Engine:
             log.info(f"[DA3] Batch {batch_num}: images [{start}:{end}] "
                      f"({end - start} frames)")
 
+            # Checkpoint: Check if this batch is already done
+            batch_depth_file = os.path.join(cache_dir, f"batch_depth_{batch_num:04d}.npz") if cache_dir else None
+            batch_conf_file = os.path.join(cache_dir, f"batch_conf_{batch_num:04d}.npz") if cache_dir else None
+
+            if getattr(config, "CHECKPOINT_DA3", False) and batch_depth_file and os.path.exists(batch_depth_file):
+                log.info(f"[DA3] Skipping Batch {batch_num} (found in cache)")
+                try:
+                    loaded_depths = np.load(batch_depth_file)
+                    loaded_confs = np.load(batch_conf_file) if os.path.exists(batch_conf_file) else None
+
+                    for i, idx in enumerate(range(start, end)):
+                        all_depths[idx] = loaded_depths[str(idx)]
+                        if loaded_confs is not None:
+                            all_confs[idx] = loaded_confs[str(idx)]
+                        else:
+                            all_confs[idx] = np.ones_like(all_depths[idx])
+                    continue
+                except Exception as e:
+                    log.warning(f"[DA3] Failed to load batch cache: {e}. Re-running.")
+
+            # --- OOM-safe inference ---
             try:
-                prediction = self.model.inference(
-                    image=batch_imgs,
-                    extrinsics=batch_exts,
-                    intrinsics=batch_ixts,
-                    align_to_input_ext_scale=True,
-                    process_res=config.DA3_PROCESS_RES,
+                results = self._infer_with_oom_recovery(
+                    batch_imgs, batch_exts, batch_ixts,
+                    config.DA3_PROCESS_RES
                 )
 
-                # Extract results
-                batch_depths = prediction.depth   # (B, H, W)
-                batch_confs = prediction.conf if hasattr(prediction, 'conf') and prediction.conf is not None else None
+                if results is None:
+                    log.error(f"[DA3] Batch {batch_num} failed permanently (OOM). Skipping.")
+                    continue
 
                 for i, idx in enumerate(range(start, end)):
-                    depth_i = batch_depths[i]
-
-                    if batch_confs is not None:
-                        conf_i = batch_confs[i]
-                    else:
-                        # If no confidence, assume full confidence
-                        conf_i = np.ones_like(depth_i, dtype=np.float32)
+                    if i >= len(results):
+                        break
+                    depth_i, conf_i = results[i]
 
                     if idx in all_depths:
                         # Overlap region: weighted average for continuity
@@ -166,24 +284,21 @@ class DA3Engine:
                         all_depths[idx] = depth_i.copy()
                         all_confs[idx] = conf_i.copy()
 
-                log.info(f"[DA3] Batch {batch_num} complete.")
+                # Save batch checkpoint
+                if cache_dir and getattr(config, "CHECKPOINT_DA3", False):
+                    batch_depth_dict = {str(idx): all_depths[idx] for idx in range(start, end) if idx in all_depths}
+                    batch_conf_dict = {str(idx): all_confs[idx] for idx in range(start, end) if idx in all_confs}
+                    if batch_depth_dict:
+                        np.savez_compressed(batch_depth_file, **batch_depth_dict)
+                        np.savez_compressed(batch_conf_file, **batch_conf_dict)
 
-            except torch.cuda.OutOfMemoryError:
-                log.error(f"[DA3] CUDA OOM on batch {batch_num}! "
-                          f"Reduce DA3_BATCH_SIZE (currently {batch_size}).")
-                torch.cuda.empty_cache()
-                gc.collect()
-                # Skip this batch but continue
-                continue
+                log.info(f"[DA3] Batch {batch_num} complete.")
 
             except Exception as e:
                 log.error(f"[DA3] Batch {batch_num} failed: {e}", exc_info=True)
                 continue
 
             finally:
-                # Aggressive VRAM cleanup between batches
-                if 'prediction' in locals():
-                    del prediction
                 torch.cuda.empty_cache()
                 gc.collect()
 
@@ -193,3 +308,27 @@ class DA3Engine:
 
         log.info(f"[DA3] Inference complete. {len(all_depths)}/{n} frames processed.")
         return all_depths, all_confs
+
+    def infer_sample(self, image_paths, extrinsics, intrinsics):
+        """
+        Quick inference on a small sample (for scale estimation).
+        No batching, no caching — just runs and returns.
+        """
+        if self.model is None:
+            raise RuntimeError("[DA3] Engine not started. Call start() first.")
+
+        results = self._infer_with_oom_recovery(
+            image_paths, extrinsics, intrinsics,
+            config.DA3_PROCESS_RES
+        )
+
+        if results is None:
+            return {}, {}
+
+        depths = {}
+        confs = {}
+        for i, (d, c) in enumerate(results):
+            depths[i] = d
+            confs[i] = c
+
+        return depths, confs

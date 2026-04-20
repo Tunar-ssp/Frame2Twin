@@ -40,7 +40,7 @@ def build_image_point_map(sparse_points):
     return image_to_points
 
 
-def align_depth_map(depth_map, world_points, pose, K):
+def align_depth_map(depth_map, world_points, pose, K, orig_w, orig_h):
     """
     Align a DA3 relative depth map to metric space using COLMAP sparse points.
     Solves: d_metric = scale * d_da3 + shift
@@ -50,6 +50,8 @@ def align_depth_map(depth_map, world_points, pose, K):
         world_points: np.ndarray (N, 3) COLMAP 3D points visible in this image
         pose:         np.ndarray (4, 4) c2w pose
         K:            np.ndarray (3, 3) intrinsic matrix
+        orig_w:       int original image width
+        orig_h:       int original image height
         
     Returns:
         aligned_depth: np.ndarray (H, W) metric depth map
@@ -76,17 +78,21 @@ def align_depth_map(depth_map, world_points, pose, K):
     if len(z_colmap) < 10:
         return depth_map, 1.0, 0.0
         
-    # 3. Project to 2D image coordinates
+    # 3. Project to 2D image coordinates (original image space)
     fx, fy = K[0, 0], K[1, 1]
     cx, cy = K[0, 2], K[1, 2]
     
-    u = (pts_cam[:, 0] * fx / z_colmap) + cx
-    v = (pts_cam[:, 1] * fy / z_colmap) + cy
+    u_orig = (pts_cam[:, 0] * fx / z_colmap) + cx
+    v_orig = (pts_cam[:, 1] * fy / z_colmap) + cy
+    
+    # 3.5. Scale coordinates to the DA3 depth map resolution
+    h, w = depth_map.shape
+    u = u_orig * (w / float(orig_w))
+    v = v_orig * (h / float(orig_h))
     
     u = np.round(u).astype(int)
     v = np.round(v).astype(int)
     
-    h, w = depth_map.shape
     in_bounds = (u >= 0) & (u < w) & (v >= 0) & (v < h)
     
     u = u[in_bounds]

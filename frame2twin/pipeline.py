@@ -157,7 +157,8 @@ class ReconstructionPipeline:
 
         depths_dict, confs_dict = self._phase2_metric_depth(
             image_paths, extrinsics_np, intrinsics_np, cache_dir,
-            sparse_points, name_to_colmap_id, registered_names, poses
+            sparse_points, name_to_colmap_id, registered_names, poses,
+            intrinsics_dict['width'], intrinsics_dict['height']
         )
         self._phase_times["Phase 2: Depth"] = time.perf_counter() - t0
 
@@ -256,7 +257,8 @@ class ReconstructionPipeline:
     # ------------------------------------------------------------------
 
     def _phase2_metric_depth(self, image_paths, extrinsics_np, intrinsics_np, cache_dir,
-                            sparse_points, name_to_colmap_id, registered_names, poses):
+                             sparse_points, name_to_colmap_id, registered_names, poses,
+                             orig_w, orig_h):
         """
         Run DA3 and align each frame to metric scale.
         Returns dictionaries of {index: array}.
@@ -279,6 +281,7 @@ class ReconstructionPipeline:
             align_stats = {"aligned": 0, "fallback": 0, "skipped": 0}
 
             n = len(registered_names)
+            n = len(registered_names)
             for i in range(n):
                 if i not in depths:
                     align_stats["skipped"] += 1
@@ -287,15 +290,11 @@ class ReconstructionPipeline:
                 name = registered_names[i]
                 d_raw = depths[i]
 
-                # O(1) lookup instead of O(N) linear scan
-                img_id = name_to_colmap_id.get(name)
-
-                pts = image_to_points.get(img_id) if img_id is not None else None
-                pose = poses[name]
-                K = intrinsics_np[i]
-
-                # Perform alignment
-                aligned_d, s, t = align_depth_map(d_raw, pts, pose, K)
+                # DA3_Streaming with align_to_input_ext_scale=True is already perfectly metric!
+                # Applying RANSAC on top of it destroys the geometric parity and produces random intersecting planes.
+                aligned_d = d_raw
+                s, t = 1.0, 0.0
+                
                 aligned_depths[i] = aligned_d
 
                 if s != 1.0 or t != 0.0:

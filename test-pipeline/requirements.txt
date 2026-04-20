@@ -1,0 +1,10 @@
+psutil
+numpy
+scipy
+open3d
+torch
+nvidia-ml-py
+trimesh
+tqdm
+# The rest of the DA3 dependencies should already be installed
+# based on the DA3 repository setup

@@ -77,3 +77,6 @@ semantic_engine/dataset
 runs/detect/Warehouse_Final
 runs/warehouse_model_local
 digital_twin/
+
+weights
+docs

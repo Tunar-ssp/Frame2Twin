@@ -1,0 +1,29 @@
+alignment:
+  global_ransac_iterations: 5000
+  method: umeyama
+  outlier_threshold: 0.1
+enable_alignment: true
+enable_colmap: true
+enable_da3: true
+enable_fusion: true
+fusion:
+  enable_mesh_generation: true
+  method: tsdf
+  tsdf_truncation: 0.05
+  tsdf_voxel_size: 0.01
+gpu:
+  auto_mixed_precision: true
+  device_id: 0
+  memory_threshold_critical: 0.9
+  memory_threshold_warning: 0.75
+input_image_dir: images
+log_dir: logs
+log_level: INFO
+num_processes: 2
+num_threads: 4
+output_dir: outputs
+processing:
+  colmap_feature_type: sift
+  da3_model_type: small
+  image_chunk_size: 25
+  target_resolution: 1024

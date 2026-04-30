@@ -45,10 +45,17 @@ class ImageLoader:
 
         Args:
             num_threads: Number of loading threads
-            target_size: Target resolution (will resize if provided)
+            target_size: Target resolution (will resize if provided, rounded to multiple of 14)
         """
         self.num_threads = num_threads
-        self.target_size = target_size
+        # DA3 requires dimensions to be multiples of patch size (14)
+        if target_size is not None:
+            patch_size = 14
+            self.target_size = (target_size // patch_size) * patch_size
+            if self.target_size != target_size:
+                logger.info(f"Adjusted target_size: {target_size} -> {self.target_size} (multiple of 14)")
+        else:
+            self.target_size = None
         self._executor = ThreadPoolExecutor(max_workers=num_threads)
 
     def discover_images(self, image_dir: str) -> List[ImageMetadata]:

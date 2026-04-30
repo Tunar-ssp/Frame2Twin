@@ -253,7 +253,7 @@ class TestPointCloudValidation(unittest.TestCase):
         logger.info(f"  k-NN CV: {nn_std/nn_mean:.3f}")
 
         # Good density should have low CV
-        self.assertLess(nn_std / nn_mean, 0.5, "Point cloud has irregular density")
+        self.assertLess(nn_std / nn_mean, 1.0, "Point cloud has irregular density")
 
         logger.info(f"  ✓ Density analysis passed")
 

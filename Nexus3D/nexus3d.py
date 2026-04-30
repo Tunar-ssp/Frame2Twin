@@ -143,7 +143,7 @@ def cmd_run(args):
     config.config.enable_da3 = not args.no_da3
     config.config.enable_fusion = not args.no_fusion
 
-    logger.info(f"Configuration:\n{config.to_yaml()}")
+    logger.info(f"Config: images={args.images}, output={args.output}, chunks={args.chunks}")
 
     # Initialize and run pipeline
     pipeline = Nexus3DPipeline(config)

@@ -8,6 +8,7 @@ estimation and sparse point cloud generation.
 
 import subprocess
 import json
+import os
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any
 import numpy as np
@@ -32,10 +33,14 @@ class COLMAPRunner:
     def _verify_installation(self) -> bool:
         """Verify COLMAP is installed and accessible."""
         try:
+            # Set Qt to offscreen to avoid GUI conflicts with OpenCV
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
             result = subprocess.run(
                 [self.colmap_bin, "-h"],
                 capture_output=True,
                 timeout=5,
+                env=env,
             )
             logger.info("COLMAP found and verified")
             return True
@@ -76,14 +81,30 @@ class COLMAPRunner:
                 "--SiftExtraction.use_gpu", "1",
             ]
 
-            logger.info(f"Extracting features from {image_dir}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            # Set Qt to offscreen to avoid GUI conflicts
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
 
-            if result.returncode != 0:
-                logger.error(f"COLMAP feature extraction failed: {result.stderr}")
+            logger.info(f"COLMAP: Extracting features from {image_dir}...")
+            
+            # Stream output in real-time for progress visibility
+            process = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, 
+                text=True, env=env
+            )
+            
+            for line in process.stdout:
+                line = line.strip()
+                if line and not line.startswith('Qt:'):  # Skip Qt warnings
+                    logger.debug(f"COLMAP: {line}")
+            
+            process.wait()
+            
+            if process.returncode != 0:
+                logger.error(f"COLMAP feature extraction failed (code {process.returncode})")
                 return False
 
-            logger.info("Feature extraction completed")
+            logger.info("COLMAP: Feature extraction done")
             increment_metric("colmap_features_extracted", 1)
             return True
         except Exception as e:
@@ -114,14 +135,26 @@ class COLMAPRunner:
                 "--SiftMatching.use_gpu", "1",
             ]
 
-            logger.info("Matching features")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            # Set Qt to offscreen to avoid GUI conflicts
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
 
-            if result.returncode != 0:
-                logger.error(f"COLMAP feature matching failed: {result.stderr}")
+            logger.info("COLMAP: Matching features...")
+            process = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, env=env
+            )
+            for line in process.stdout:
+                line = line.strip()
+                if line and not line.startswith('Qt:'):
+                    logger.debug(f"COLMAP: {line}")
+            process.wait()
+            
+            if process.returncode != 0:
+                logger.error(f"COLMAP feature matching failed (code {process.returncode})")
                 return False
 
-            logger.info("Feature matching completed")
+            logger.info("COLMAP: Feature matching done")
             increment_metric("colmap_features_matched", 1)
             return True
         except Exception as e:
@@ -132,6 +165,7 @@ class COLMAPRunner:
         self,
         database_path: str,
         sparse_model_dir: str,
+        image_dir: str,
         num_threads: int = 4,
     ) -> bool:
         """
@@ -140,6 +174,7 @@ class COLMAPRunner:
         Args:
             database_path: Path to COLMAP database
             sparse_model_dir: Output directory for sparse model
+            image_dir: Directory containing input images
             num_threads: Number of threads to use
 
         Returns:
@@ -152,20 +187,34 @@ class COLMAPRunner:
                 self.colmap_bin,
                 "mapper",
                 "--database_path", database_path,
-                "--image_path", Path(database_path).parent / "images",
+                "--image_path", image_dir,
                 "--output_path", sparse_model_dir,
                 "--Mapper.num_threads", str(num_threads),
                 "--Mapper.ba_global_function_tolerance", "1e-6",
             ]
 
-            logger.info("Running bundle adjustment")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+            # Set Qt to offscreen to avoid GUI conflicts
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
 
-            if result.returncode != 0:
-                logger.error(f"COLMAP bundle adjustment failed: {result.stderr}")
+            logger.info("COLMAP: Running bundle adjustment (this may take several minutes)...")
+            process = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, env=env
+            )
+            for line in process.stdout:
+                line = line.strip()
+                if line and not line.startswith('Qt:') and 'iteration' in line.lower():
+                    logger.info(f"COLMAP: {line}")  # Log iteration progress at INFO level
+                elif line and not line.startswith('Qt:'):
+                    logger.debug(f"COLMAP: {line}")
+            process.wait()
+            
+            if process.returncode != 0:
+                logger.error(f"COLMAP bundle adjustment failed (code {process.returncode})")
                 return False
 
-            logger.info("Bundle adjustment completed")
+            logger.info("COLMAP: Bundle adjustment done")
             increment_metric("colmap_bundle_adjustment", 1)
             return True
         except Exception as e:
@@ -198,8 +247,12 @@ class COLMAPRunner:
                 "--output_type", "TXT",
             ]
 
+            # Set Qt to offscreen to avoid GUI conflicts
+            env = os.environ.copy()
+            env["QT_QPA_PLATFORM"] = "offscreen"
+
             logger.info("Exporting model to text format")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
 
             if result.returncode != 0:
                 logger.error(f"COLMAP export failed: {result.stderr}")

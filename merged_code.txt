@@ -1,0 +1,485 @@
+--- FILE: main.py ---
+
+import argparse
+import sys
+import os
+
+from core.pipeline import DigitalTwinPipeline
+from utils.logger import logger
+
+def main():
+    parser = argparse.ArgumentParser(description="Depth Anything 3 + COLMAP Scalable Digital Twin Pipeline")
+    parser.add_argument("input_dir", type=str, help="Directory containing input images")
+    
+    args = parser.parse_args()
+    
+    if not os.path.exists(args.input_dir):
+        logger.error(f"Input directory does not exist: {args.input_dir}")
+        sys.exit(1)
+        
+    pipeline = DigitalTwinPipeline(args.input_dir)
+    pipeline.run()
+
+if __name__ == "__main__":
+    main()
+
+
+==================================================
+
+--- FILE: utils/__init__.py ---
+
+
+
+==================================================
+
+--- FILE: utils/logger.py ---
+
+import logging
+import os
+import sys
+from config.settings import PipelineConfig
+
+def setup_logger(name="PipelineLogger"):
+    """
+    Sets up a logger that outputs to both console and file.
+    Includes timestamps and module info for easy debugging.
+    """
+    PipelineConfig.setup_directories()
+    
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.DEBUG)
+    
+    # Avoid duplicate handlers if setup_logger is called multiple times
+    if logger.handlers:
+        return logger
+        
+    formatter = logging.Formatter(
+        '%(asctime)s | %(levelname)-8s | %(name)s | %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    
+    # File Handler
+    log_file = os.path.join(PipelineConfig.LOG_DIR, "pipeline.log")
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(formatter)
+    
+    # Console Handler
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(formatter)
+    
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+    
+    return logger
+
+# Global logger instance
+logger = setup_logger()
+
+
+==================================================
+
+--- FILE: utils/monitor.py ---
+
+import time
+import threading
+import psutil
+import torch
+from utils.logger import logger
+from config.settings import PipelineConfig
+
+class HardwareMonitor:
+    """
+    Background monitor to watch system RAM and GPU VRAM.
+    If thresholds are exceeded, it can force a cache clear.
+    """
+    def __init__(self):
+        self._stop_event = threading.Event()
+        self._thread = None
+        
+    def start(self):
+        if self._thread is not None:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._thread.start()
+        logger.info("HardwareMonitor started.")
+        
+    def stop(self):
+        if self._thread is not None:
+            self._stop_event.set()
+            self._thread.join()
+            self._thread = None
+            logger.info("HardwareMonitor stopped.")
+            
+    def check_memory_once(self, auto_flush=True):
+        """
+        Check memory manually and optionally flush cache if limits are breached.
+        Returns (vram_percent, ram_percent)
+        """
+        # RAM
+        ram_percent = psutil.virtual_memory().percent
+        
+        # VRAM
+        vram_percent = 0.0
+        if torch.cuda.is_available():
+            # Returns (free, total) in bytes
+            free_mem, total_mem = torch.cuda.mem_get_info()
+            used_mem = total_mem - free_mem
+            vram_percent = (used_mem / total_mem) * 100.0
+            
+        if auto_flush:
+            self._handle_thresholds(vram_percent, ram_percent)
+            
+        return vram_percent, ram_percent
+        
+    def _handle_thresholds(self, vram_percent, ram_percent):
+        cleared = False
+        if vram_percent > PipelineConfig.VRAM_CRITICAL_PERCENT:
+            logger.warning(f"CRITICAL: VRAM at {vram_percent:.1f}% (Limit: {PipelineConfig.VRAM_CRITICAL_PERCENT}%). Flushing CUDA cache.")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            cleared = True
+            
+        if ram_percent > PipelineConfig.RAM_CRITICAL_PERCENT:
+            logger.warning(f"CRITICAL: RAM at {ram_percent:.1f}% (Limit: {PipelineConfig.RAM_CRITICAL_PERCENT}%). Triggering garbage collection.")
+            import gc
+            gc.collect()
+            cleared = True
+            
+        if cleared:
+            # Re-check after clearing
+            if torch.cuda.is_available():
+                free_mem, total_mem = torch.cuda.mem_get_info()
+                new_vram = ((total_mem - free_mem) / total_mem) * 100.0
+                logger.info(f"After flush: VRAM {new_vram:.1f}%")
+            
+    def _monitor_loop(self):
+        while not self._stop_event.is_set():
+            vram_p, ram_p = self.check_memory_once(auto_flush=True)
+            # Log periodically if it's getting high, but not critical yet
+            if vram_p > (PipelineConfig.VRAM_CRITICAL_PERCENT - 10.0) or ram_p > (PipelineConfig.RAM_CRITICAL_PERCENT - 10.0):
+                logger.info(f"Memory approaching limits - VRAM: {vram_p:.1f}%, RAM: {ram_p:.1f}%")
+                
+            time.sleep(PipelineConfig.MONITOR_INTERVAL_SEC)
+
+
+==================================================
+
+--- FILE: config/__init__.py ---
+
+
+
+==================================================
+
+--- FILE: config/settings.py ---
+
+import os
+
+class PipelineConfig:
+    # ---------------------------------------------------------
+    # System Paths
+    # ---------------------------------------------------------
+    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    LOG_DIR = os.path.join(BASE_DIR, "logs")
+    OUTPUT_DIR = os.path.join(BASE_DIR, "output")
+    DA3_OUTPUT_DIR = os.path.join(OUTPUT_DIR, "da3_chunks")
+    
+    # ---------------------------------------------------------
+    # Hardware & Memory Monitoring Settings
+    # ---------------------------------------------------------
+    VRAM_CRITICAL_PERCENT = 90.0
+    RAM_CRITICAL_PERCENT = 85.0
+    MONITOR_INTERVAL_SEC = 2.0  # Check memory every 2 seconds
+
+    # ---------------------------------------------------------
+    # DA3 & Chunking Settings
+    # ---------------------------------------------------------
+    # We use da3metric-large to get metric depth and allow inter-chunk alignment!
+    DA3_MODEL_NAME = "da3metric-large"
+    DA3_PROCESS_RES = 504
+    CHUNK_SIZE = 15
+    CHUNK_OVERLAP = 5
+    
+    # ---------------------------------------------------------
+    # Point Cloud Fusion Settings
+    # ---------------------------------------------------------
+    VOXEL_SIZE_DOWNSAMPLE = 0.005  # 5mm voxel size for the final mesh
+    
+    @classmethod
+    def setup_directories(cls):
+        os.makedirs(cls.LOG_DIR, exist_ok=True)
+        os.makedirs(cls.OUTPUT_DIR, exist_ok=True)
+        os.makedirs(cls.DA3_OUTPUT_DIR, exist_ok=True)
+
+
+==================================================
+
+--- FILE: core/__init__.py ---
+
+
+
+==================================================
+
+--- FILE: core/pipeline.py ---
+
+import os
+import sys
+import glob
+
+# Ensure Depth-Anything-3 is in path so we can import its modules
+DA3_PATH = "/home/tunar_ssp/Documents/MyCode/playground/Depth-Anything-3/src"
+if DA3_PATH not in sys.path:
+    sys.path.append(DA3_PATH)
+
+import torch
+import gc
+from depth_anything_3.api import DepthAnything3
+from utils.logger import logger
+from utils.monitor import HardwareMonitor
+from config.settings import PipelineConfig
+from core.fusion import PointCloudFusion
+
+class DigitalTwinPipeline:
+    def __init__(self, input_image_dir: str):
+        self.input_image_dir = os.path.abspath(input_image_dir)
+        self.monitor = HardwareMonitor()
+        PipelineConfig.setup_directories()
+        
+    def run(self):
+        logger.info("=== Starting DA3-First Metric Digital Twin Pipeline ===")
+        self.monitor.start()
+        
+        try:
+            # 1. Image Discovery
+            image_paths = sorted(glob.glob(os.path.join(self.input_image_dir, "*.png")) + 
+                               glob.glob(os.path.join(self.input_image_dir, "*.jpg")))
+            
+            if not image_paths:
+                raise RuntimeError(f"No images found in {self.input_image_dir}")
+                
+            logger.info(f"Found {len(image_paths)} images.")
+            
+            # 2. Chunking
+            step = PipelineConfig.CHUNK_SIZE - PipelineConfig.CHUNK_OVERLAP
+            chunks = []
+            for i in range(0, len(image_paths), step):
+                end = min(i + PipelineConfig.CHUNK_SIZE, len(image_paths))
+                chunk_paths = image_paths[i:end]
+                if len(chunk_paths) >= 2:
+                    chunks.append(chunk_paths)
+                if end == len(image_paths):
+                    break
+                    
+            logger.info(f"Created {len(chunks)} chunks (size {PipelineConfig.CHUNK_SIZE}, overlap {PipelineConfig.CHUNK_OVERLAP}).")
+            
+            # 3. DA3 Inference
+            logger.info("--- Step 1: DA3 Metric Inference (COLMAP Export) ---")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            logger.info(f"Loading DA3 model: {PipelineConfig.DA3_MODEL_NAME} on {device}")
+            
+            # Enable cuDNN autotuner to maximize GPU throughput for convolutions
+            if device == "cuda":
+                torch.backends.cudnn.benchmark = True
+                
+            da3_model = DepthAnything3(preset=PipelineConfig.DA3_MODEL_NAME)
+            da3_model.to(device)
+            
+            from tqdm import tqdm
+            logger.info(f"Starting DA3 Inference on {len(chunks)} chunks...")
+            for chunk_idx, chunk_imgs in enumerate(tqdm(chunks, desc="DA3 Inference", unit="chunk")):
+                self.monitor.check_memory_once()
+                
+                chunk_export_dir = os.path.join(PipelineConfig.DA3_OUTPUT_DIR, f"chunk_{chunk_idx:04d}")
+                os.makedirs(chunk_export_dir, exist_ok=True)
+                
+                # Robust Checkpointing: Skip if chunk was previously completed successfully
+                done_marker = os.path.join(chunk_export_dir, ".done")
+                if os.path.exists(done_marker):
+                    logger.debug(f"Chunk {chunk_idx + 1}/{len(chunks)} already processed. Skipping.")
+                    continue
+                
+                # We use extrinsics=None to let DA3 estimate pose from scratch!
+                prediction = da3_model.inference(
+                    image=chunk_imgs,
+                    extrinsics=None,
+                    align_to_input_ext_scale=False, # We want DA3's native metric scale
+                    process_res=PipelineConfig.DA3_PROCESS_RES,
+                    export_dir=chunk_export_dir,
+                    export_format="colmap", # Native COLMAP export (no GLB gltf axis flips!)
+                )
+                
+                # Mark as successfully completed to guarantee checkpoint integrity
+                with open(done_marker, "w") as f:
+                    f.write("done")
+                    
+                logger.info(f"Chunk {chunk_idx + 1} completed.")
+                
+                # Aggressive memory flush
+                del prediction
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    
+            # Free DA3 Model
+            logger.info("Freeing DA3 Model...")
+            del da3_model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                
+            # 4. Point Cloud Fusion
+            logger.info("--- Step 2: Global Point Cloud Fusion via Overlaps ---")
+            fusion = PointCloudFusion(PipelineConfig.DA3_OUTPUT_DIR)
+            final_output = os.path.join(PipelineConfig.OUTPUT_DIR, "final_digital_twin.ply")
+            fusion.fuse(final_output)
+            
+            logger.info("=== Pipeline Completed Successfully ===")
+            
+        except Exception as e:
+            logger.exception(f"Pipeline failed: {e}")
+            sys.exit(1)
+        finally:
+            self.monitor.stop()
+
+
+==================================================
+
+--- FILE: core/fusion.py ---
+
+import os
+import sys
+import open3d as o3d
+import numpy as np
+import pycolmap
+from tqdm import tqdm
+from utils.logger import logger
+from config.settings import PipelineConfig
+
+# Ensure DA3 is in path for Umeyama alignment utils
+DA3_PATH = "/home/tunar_ssp/Documents/MyCode/playground/Depth-Anything-3/src"
+if DA3_PATH not in sys.path:
+    sys.path.append(DA3_PATH)
+
+from depth_anything_3.utils.pose_align import align_poses_umeyama, apply_umeyama_alignment_to_ext
+
+def ext_to_matrix(image):
+    """Convert pycolmap Image object to 4x4 World-to-Camera extrinsic matrix"""
+    pose = image.cam_from_world()
+    rot = pose.rotation.matrix()
+    t = pose.translation
+    ext = np.eye(4)
+    ext[:3, :3] = rot
+    ext[:3, 3] = t
+    return ext
+
+class PointCloudFusion:
+    def __init__(self, da3_chunks_dir: str):
+        self.chunks_dir = da3_chunks_dir
+        
+    def fuse(self, output_path: str):
+        logger.info("Fusing COLMAP chunks via pose overlap...")
+        
+        chunk_dirs = sorted([
+            os.path.join(self.chunks_dir, d) 
+            for d in os.listdir(self.chunks_dir) 
+            if os.path.isdir(os.path.join(self.chunks_dir, d))
+        ])
+        
+        if not chunk_dirs:
+            logger.error("No chunks to fuse.")
+            return
+
+        merged_pcd = o3d.geometry.PointCloud()
+        global_extrinsics = {} # Map from image_name -> 4x4 w2c matrix in global frame
+
+        for idx, cdir in enumerate(tqdm(chunk_dirs, desc="Fusing Chunks")):
+            # Pycolmap exports either .txt or .bin, but mostly .txt or .bin in DA3
+            if not (os.path.exists(os.path.join(cdir, "cameras.txt")) or os.path.exists(os.path.join(cdir, "cameras.bin"))):
+                logger.warning(f"Skipping {cdir}: No COLMAP reconstruction found.")
+                continue
+                
+            recon = pycolmap.Reconstruction(cdir)
+            
+            # 1. Extract image poses for this chunk
+            chunk_images = {}
+            for img_id, img in recon.images.items():
+                chunk_images[img.name] = ext_to_matrix(img)
+                
+            # 2. Extract 3D points
+            points = []
+            colors = []
+            for p3d in recon.points3D.values():
+                points.append(p3d.xyz)
+                colors.append(p3d.color / 255.0)
+                
+            points = np.array(points)
+            colors = np.array(colors)
+            
+            if idx == 0:
+                # Chunk 0 establishes the global coordinate system
+                global_extrinsics.update(chunk_images)
+                if len(points) > 0:
+                    pcd = o3d.geometry.PointCloud()
+                    pcd.points = o3d.utility.Vector3dVector(points)
+                    pcd.colors = o3d.utility.Vector3dVector(colors)
+                    merged_pcd += pcd
+            else:
+                # 3. Find overlapping frames
+                overlap_names = sorted(list(set(global_extrinsics.keys()) & set(chunk_images.keys())))
+                if not overlap_names:
+                    logger.warning(f"No overlapping frames found for {cdir}. Point cloud will be disjointed!")
+                    continue
+                    
+                # Get W2C extrinsics for overlaps
+                ext_ref = np.stack([global_extrinsics[name] for name in overlap_names]) # (N, 4, 4)
+                ext_est = np.stack([chunk_images[name] for name in overlap_names]) # (N, 4, 4)
+                
+                # 4. Compute Umeyama Sim(3) alignment
+                # align_poses_umeyama takes W2C matrices (N, 3, 4) or (N, 4, 4)
+                r, t, s = align_poses_umeyama(
+                    ext_ref[:, :3, :], 
+                    ext_est[:, :3, :], 
+                    ransac=(len(overlap_names) >= 4)
+                )
+                
+                # 5. Transform 3D Points
+                # Umeyama returns transform that maps C2W_est -> C2W_ref
+                # Since points are in world frame (like C2W origins), we apply it directly:
+                # X_ref = s * R * X_est + t
+                if len(points) > 0:
+                    aligned_points = s * (r @ points.T).T + t
+                    pcd = o3d.geometry.PointCloud()
+                    pcd.points = o3d.utility.Vector3dVector(aligned_points)
+                    pcd.colors = o3d.utility.Vector3dVector(colors)
+                    merged_pcd += pcd
+                    
+                # 6. Transform all chunk extrinsics to global frame and store them
+                all_names = list(chunk_images.keys())
+                all_ext_est = np.stack(list(chunk_images.values())) # (M, 4, 4)
+                
+                # apply_umeyama_alignment_to_ext transforms W2C matrices
+                aligned_ext = apply_umeyama_alignment_to_ext(r, t, s, all_ext_est[:, :3, :])
+                
+                for name, ext in zip(all_names, aligned_ext):
+                    if name not in global_extrinsics:
+                        global_extrinsics[name] = ext
+
+        logger.info(f"Raw merged points: {len(merged_pcd.points)}")
+        
+        # 7. Downsample & Clean
+        voxel_size = PipelineConfig.VOXEL_SIZE_DOWNSAMPLE
+        logger.info(f"Downsampling (voxel_size={voxel_size}m)...")
+        final_pcd = merged_pcd.voxel_down_sample(voxel_size=voxel_size)
+        
+        logger.info("Removing statistical outliers...")
+        final_pcd, _ = final_pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+        
+        logger.info(f"Final points: {len(final_pcd.points)}")
+        o3d.io.write_point_cloud(output_path, final_pcd)
+        logger.info(f"Saved to {output_path}")
+
+
+==================================================
+

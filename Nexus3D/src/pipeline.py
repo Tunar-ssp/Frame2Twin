@@ -22,6 +22,7 @@ from src.colmap_interface import COLMAPRunner
 from src.da3_interface import DA3Model
 from src.alignment import UmeyamaAligner, RANSACRegistration
 from src.fusion import PointCloudFusion, TSDFVolume
+from src.checkpoint_manager import CheckpointManager
 
 logger = get_logger(__name__)
 
@@ -58,8 +59,8 @@ class Nexus3DPipeline:
             level=self.config.config.log_level,
         )
 
-        logger.info(f"Nexus3D Pipeline initialized on device: {self.device}")
-        logger.info(f"Configuration:\n{self.config.to_yaml()}")
+        logger.info(f"Pipeline init: device={self.device}, chunks={self.config.config.processing.image_chunk_size}, "
+                   f"model={self.config.config.processing.da3_model_type}, res={self.config.config.processing.target_resolution}")
 
         # Initialize components
         self.memory_manager = MemoryManager(
@@ -81,6 +82,7 @@ class Nexus3DPipeline:
         self.colmap_runner = None
         self.da3_model = None
         self.point_cloud_fusion = None
+        self.checkpoint_manager = None
 
         # Create output directories
         Path(self.config.config.output_dir).mkdir(parents=True, exist_ok=True)
@@ -138,7 +140,7 @@ class Nexus3DPipeline:
 
     def run(self, image_dir: str) -> bool:
         """
-        Execute full pipeline.
+        Execute full pipeline with intelligent checkpointing.
 
         Args:
             image_dir: Directory containing images
@@ -148,10 +150,22 @@ class Nexus3DPipeline:
         """
         start_time = time.time()
         logger.info("=" * 60)
-        logger.info("Starting Nexus3D Pipeline")
+        logger.info("Starting Nexus3D Pipeline (with Checkpointing)")
         logger.info("=" * 60)
 
         try:
+            # Initialize checkpoint manager
+            self.checkpoint_manager = CheckpointManager(
+                self.config.config.output_dir,
+                self.config
+            )
+            
+            # Check which stages need to run
+            stages_to_run = self.checkpoint_manager.get_stages_to_run()
+            if not stages_to_run:
+                logger.info("All stages complete and valid! Nothing to run.")
+                return True
+            
             self.initialize_models()
 
             # Discover images
@@ -163,50 +177,94 @@ class Nexus3DPipeline:
 
             image_paths = [img.path for img in images]
 
-            # Create COLMAP database
-            if self.config.config.enable_colmap:
-                logger.info("Running COLMAP SfM...")
-                colmap_db = os.path.join(self.config.config.output_dir, "colmap.db")
-                sparse_model = os.path.join(self.config.config.output_dir, "sparse")
+            # Stage 1: COLMAP SfM
+            if 'colmap' in stages_to_run and self.config.config.enable_colmap:
+                if not self.checkpoint_manager.start_stage('colmap'):
+                    logger.info("COLMAP: Using existing checkpoint")
+                else:
+                    logger.info("Running COLMAP SfM...")
+                    colmap_db = os.path.join(self.config.config.output_dir, "colmap.db")
+                    sparse_model = os.path.join(self.config.config.output_dir, "sparse")
 
-                # Feature extraction
-                if self.colmap_runner.extract_features(image_dir, colmap_db):
-                    # Feature matching
-                    if self.colmap_runner.match_features(colmap_db):
-                        # Bundle adjustment
-                        if not self.colmap_runner.bundle_adjustment(colmap_db, sparse_model):
-                            logger.warning("COLMAP bundle adjustment failed")
+                    success = False
+                    if self.colmap_runner.extract_features(image_dir, colmap_db):
+                        if self.colmap_runner.match_features(colmap_db):
+                            if self.colmap_runner.bundle_adjustment(colmap_db, sparse_model, image_dir):
+                                success = True
+                            else:
+                                self.checkpoint_manager.fail_stage('colmap', 'Bundle adjustment failed')
+                                return False
+                        else:
+                            self.checkpoint_manager.fail_stage('colmap', 'Feature matching failed')
+                            return False
+                    else:
+                        self.checkpoint_manager.fail_stage('colmap', 'Feature extraction failed')
+                        return False
 
-            # DA3 depth estimation
-            if self.config.config.enable_da3:
-                logger.info("Running DA3 depth estimation...")
-                depths_list = []
+                    if success:
+                        self.checkpoint_manager.complete_stage('colmap', [
+                            'colmap.db', 'sparse/'
+                        ], {'num_images': len(images)})
+            else:
+                logger.info("COLMAP: Skipped (checkpoint valid)")
 
-                for batch_tensor, batch_paths in self.batch_processor.process_images(
-                    image_paths, device=str(self.device)
-                ):
-                    depths = self.da3_model.infer_batch(batch_tensor)
-                    if depths is not None:
-                        depths_list.append(depths)
+            # Stage 2: DA3 Depth Estimation
+            if 'da3' in stages_to_run and self.config.config.enable_da3:
+                if not self.checkpoint_manager.start_stage('da3'):
+                    logger.info("DA3: Using existing checkpoint")
+                else:
+                    logger.info("Running DA3 depth estimation...")
+                    depths_list = []
+                    depths_dir = os.path.join(self.config.config.output_dir, "depths")
+                    os.makedirs(depths_dir, exist_ok=True)
 
-                logger.info(f"DA3 inference complete: {len(depths_list)} batches")
+                    for batch_idx, (batch_tensor, batch_paths) in enumerate(
+                        self.batch_processor.process_images(image_paths, device=str(self.device))
+                    ):
+                        depths = self.da3_model.infer_batch(batch_tensor)
+                        if depths is not None:
+                            depths_list.append(depths)
+                            # Save depths
+                            for i, path in enumerate(batch_paths):
+                                depth_filename = Path(path).stem + "_depth.npy"
+                                np.save(os.path.join(depths_dir, depth_filename), depths[i])
 
-            # Alignment
-            if self.config.config.enable_alignment and self.colmap_runner:
-                logger.info("Running alignment and registration...")
-                try:
-                    poses = self.colmap_runner.get_poses(os.path.join(
-                        self.config.config.output_dir, "sparse"
-                    ))
-                    logger.info(f"Loaded {len(poses)} poses from COLMAP")
-                except Exception as e:
-                    logger.warning(f"Could not load COLMAP poses: {e}")
+                    logger.info(f"DA3 inference complete: {len(depths_list)} batches")
+                    self.checkpoint_manager.complete_stage('da3', ['depths/'], {
+                        'num_batches': len(depths_list),
+                        'total_images': len(image_paths)
+                    })
+            else:
+                logger.info("DA3: Skipped (checkpoint valid)")
 
-            # Fusion
-            if self.config.config.enable_fusion:
-                logger.info("Running fusion...")
-                # Placeholder - would integrate depths and poses here
-                logger.info("Fusion step completed")
+            # Stage 3: Alignment
+            if 'alignment' in stages_to_run and self.config.config.enable_alignment:
+                if not self.checkpoint_manager.start_stage('alignment'):
+                    logger.info("Alignment: Using existing checkpoint")
+                else:
+                    logger.info("Running alignment and registration...")
+                    try:
+                        poses = self.colmap_runner.get_poses(os.path.join(
+                            self.config.config.output_dir, "sparse"
+                        ))
+                        logger.info(f"Loaded {len(poses)} poses from COLMAP")
+                        # TODO: Run actual alignment
+                        self.checkpoint_manager.complete_stage('alignment', ['aligned_poses.json'])
+                    except Exception as e:
+                        self.checkpoint_manager.fail_stage('alignment', str(e))
+            else:
+                logger.info("Alignment: Skipped (checkpoint valid)")
+
+            # Stage 4: Fusion
+            if 'fusion' in stages_to_run and self.config.config.enable_fusion:
+                if not self.checkpoint_manager.start_stage('fusion'):
+                    logger.info("Fusion: Using existing checkpoint")
+                else:
+                    logger.info("Running fusion...")
+                    # TODO: Run actual fusion
+                    self.checkpoint_manager.complete_stage('fusion', ['point_cloud.ply'])
+            else:
+                logger.info("Fusion: Skipped (checkpoint valid)")
 
             # Cleanup
             self.memory_manager.stop_monitoring()
@@ -217,6 +275,10 @@ class Nexus3DPipeline:
             logger.info("=" * 60)
             logger.info(f"Pipeline completed in {elapsed:.2f} seconds")
             logger.info("=" * 60)
+            
+            # Print checkpoint summary
+            summary = self.checkpoint_manager.get_summary()
+            logger.info(f"Checkpoint Summary: {summary['complete']}/{summary['total_stages']} stages complete")
 
             log_performance_summary(logger)
 

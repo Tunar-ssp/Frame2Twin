@@ -65,8 +65,15 @@ class DA3Model:
             # Import from local DA3 installation
             try:
                 # Try importing from project root first
-                sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-                from Depth_Anything_3.src.depth_anything_3.api import DepthAnything3
+                project_root = Path(__file__).parent.parent.parent
+                
+                # Add Depth-Anything-3/src to path for proper import
+                da3_src_path = project_root / "Depth-Anything-3" / "src"
+                if da3_src_path.exists():
+                    sys.path.insert(0, str(da3_src_path))
+                
+                # Import directly from depth_anything_3 (src is now in path)
+                from depth_anything_3.api import DepthAnything3
                 
                 logger.info(f"Loading REAL DA3 model ({self.model_type})...")
                 
@@ -151,30 +158,49 @@ class DA3Model:
                     logger.debug("Using placeholder inference")
                     depths = self.model.infer_batch(batch_images)
                 else:
-                    # Real DA3 model - support extrinsics
-                    if extrinsics is not None and align_to_input_scale:
-                        logger.debug("Running DA3 with COLMAP extrinsics (metric-aware)")
-                        # Pass extrinsics to enable metric depth
-                        try:
-                            depths = self.model(
-                                batch_images,
-                                extrinsics=torch.from_numpy(extrinsics).to(self.device).float(),
-                                camera_matrix=torch.from_numpy(camera_matrix).to(self.device).float() if camera_matrix is not None else None,
-                            )
-                        except (TypeError, RuntimeError) as e:
-                            logger.warning(f"DA3 extrinsics call failed ({e}), trying without extrinsics")
-                            depths = self.model(batch_images)
-                    else:
-                        logger.debug("Running DA3 without extrinsics (monocular depth)")
-                        depths = self.model(batch_images)
+                    # Real DA3 model - use inference() API which handles preprocessing
+                    # Convert tensor batch back to image paths for DA3 inference
+                    # DA3's inference() handles resizing to patch multiples (14x14)
+                    logger.debug("Running DA3 inference with preprocessing")
+                    
+                    # TODO: We need image paths, not tensors. This requires restructuring data_pipeline.
+                    # For now, use forward() but ensure dimensions are patch multiples
+                    
+                    # DA3 expects (B, N, 3, H, W) where N is num frames
+                    if batch_images.dim() == 4:
+                        batch_images = batch_images.unsqueeze(1)  # Add frame dimension: (B, 1, 3, H, W)
+                    
+                    # Ensure dimensions are multiples of patch size (14)
+                    B, N, C, H, W = batch_images.shape
+                    patch_size = 14
+                    new_H = (H // patch_size) * patch_size
+                    new_W = (W // patch_size) * patch_size
+                    if H != new_H or W != new_W:
+                        batch_images = torch.nn.functional.interpolate(
+                            batch_images.view(B * N, C, H, W),
+                            size=(new_H, new_W),
+                            mode='bilinear',
+                            align_corners=False
+                        ).view(B, N, C, new_H, new_W)
+                        logger.debug(f"Resized to patch multiple: ({H}, {W}) -> ({new_H}, {new_W})")
+                    
+                    # Run forward pass - must pass empty export_feat_layers to avoid None error
+                    output = self.model.forward(batch_images, export_feat_layers=[])
+                    depths = output.get('depth', None) if isinstance(output, dict) else output
 
                 # Convert to numpy
                 if isinstance(depths, torch.Tensor):
                     depths = depths.cpu().numpy()
 
-                # Ensure (B, H, W) format
-                if len(depths.shape) == 2:
-                    depths = depths[None]
+                # Ensure (B, H, W) format - DA3 returns (B, 1, H, W) or (N, H, W)
+                if isinstance(depths, np.ndarray):
+                    # Squeeze channel dimension if present: (B, 1, H, W) -> (B, H, W)
+                    if len(depths.shape) == 4 and depths.shape[1] == 1:
+                        depths = depths.squeeze(1)
+                    elif len(depths.shape) == 3 and depths.shape[0] == 1:
+                        depths = depths.squeeze(0)
+                    elif len(depths.shape) == 2:
+                        depths = depths[None]
 
                 # Validate output
                 if depths is None or depths.size == 0:

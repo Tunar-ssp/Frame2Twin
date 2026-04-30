@@ -10,8 +10,8 @@ gpu:
   auto_mixed_precision: true
 
 processing:
-  image_chunk_size: 25
-  target_resolution: 1024
+  image_chunk_size: 10
+  target_resolution: 504
   colmap_feature_type: sift
   da3_model_type: small
 

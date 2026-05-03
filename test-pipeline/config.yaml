@@ -1,0 +1,115 @@
+# =============================================================================
+# Pipeline Configuration — 3D Reconstruction from 1000+ Images on 8GB VRAM
+#
+# Key Integration Points:
+#   DA3: use_ray_pose=True enables Dual-DPT ray-based pose estimation (Paper §3-4)
+#   BUFFER-X: scene_type selects config preset (3DMatch/KITTI)
+#             voxel size is determined internally by geometric bootstrapping
+#             (Paper §IV-A, Eq. 3) — NOT overridden by this config
+# =============================================================================
+
+input:
+  image_dir: "../images/myroom_frames"             # 419 frames
+  image_extensions: [".jpg", ".jpeg", ".png"]
+  sort_by: "name"                      # "name" or "exif"
+
+output:
+  work_dir: "./workdir"                # all intermediate + final outputs go here
+  final_ply: "reconstruction.ply"
+
+# --- Phase 0: Image Preprocessing ---
+preprocess:
+  blur_threshold: 15.0                 # Laplacian variance — below = blurry (15 for indoor video)
+  overexposure_pct: 0.15               # flag if >15% pixels at 255
+  underexposure_pct: 0.20              # flag if >20% pixels below 20
+  min_texture_gradient: 2.0            # mean gradient — below = textureless (2.0 for indoor)
+  min_feature_matches: 15              # ORB matches for overlap — lowered to reduce gap splitting
+  sort_method: "name"                  # "name", "exif", or "visual"
+  remove_duplicates: true
+
+# --- Phase 1: DA3 Depth Inference ---
+# DA3 Paper: "Recovering the Visual Space from Any Views"
+# use_ray_pose uses the Dual-DPT head's ray prediction to recover camera poses
+# from per-pixel 3D direction vectors. This is more accurate than the camera
+# decoder approach and produces consistent geometry without calibrated cameras.
+#
+# MODEL SELECTION (8GB VRAM):
+#   "depth-anything/DA3-LARGE-1.1"  → ViT-L only (~1.2GB VRAM) ← recommended
+#   "depth-anything/DA3-SMALL"      → ViT-S (~0.5GB VRAM, lower quality)
+#   "../Depth-Anything-3/da3_streaming/weights" → ViT-G+ViT-L nested (6.3GB, needs 16GB+ VRAM)
+#
+# RESOLUTION: must be multiple of 14. Higher = more detail but more VRAM.
+#   294  → 168×294 (49K px) — low quality, ~1.0s/chunk
+#   504  → 504×504 (254K px) — DA3 default, 5× more detail, ~2s/chunk ← recommended
+#   588  → 336×588 — highest for 8GB VRAM with 15-frame chunks
+da3:
+  model_dir: "depth-anything/DA3-LARGE-1.1"   # HF model ID — auto-downloads ViT-L (~1.2GB VRAM)
+  process_res: 504                     # DA3 default — 5× more detail than 294
+  chunk_size: 25                      # images per DA3 forward pass
+  overlap: 5                           # shared frames between chunks (reduced to avoid duplicates)
+  conf_thresh_percentile: 40
+  use_ray_pose: true                   # ray-based pose estimation (recommended)
+  device: "cuda:0"
+
+# --- Phase 2: Point Cloud Building ---
+clouds:
+  conf_threshold_coef: 0.3             # reject pixels with conf < mean * this (0.3 = keep more)
+  max_points_per_frame: 80000          # subsample cap per frame (higher for 504 res)
+  min_depth: 0.01                      # meters — reject closer
+  max_depth: 10.0                      # meters — reject farther (set 100 for outdoor)
+  flying_pixel_gradient_mult: 5.0      # reject if gradient > N × median
+  depth_edge_erosion_px: 2             # erode mask at depth edges
+
+# --- Phase 2.5: Scale Calibration ---
+scale:
+  method: "anchor"                     # "anchor" (all vs chunk0) or "chain" (sequential)
+  scale_ratio_clamp_min: 0.3           # reject if scale factor < this
+  scale_ratio_clamp_max: 3.0           # reject if scale factor > this
+  cumulative_drift_warn: 0.3           # warn if |cumulative_scale - 1| > this
+
+# --- Phase 3: BUFFER-X Registration ---
+# BUFFER-X Paper: "Towards Zero-Shot Point Cloud Registration"
+# Geometric bootstrapping (§IV-A): Automatic voxel size via sphericity analysis.
+#   DO NOT set a fixed voxel_downsample — it would defeat the adaptive algorithm.
+#   Only max_points is used as an OOM safety cap.
+# Multi-scale matching (§IV-B,C): 3 scales with cross-scale consensus.
+# KISS-Matcher (§V-B): k-core graph pruning + GNC solver, ~100× faster than RANSAC.
+# Early exit (§V-A): BUFFER-X-Lite mode — processes middle scale only if confident.
+registration:
+  pose_estimator: "kiss_matcher"       # "ransac" or "kiss_matcher" (recommended)
+  kiss_resolution: 0.3
+  max_points: 50000                    # Cap at 50k to prevent OOM on 8GB GPUs
+  min_inliers: 10                      # below = registration failed
+  max_translation_m: 20.0             # reject transforms larger than this
+  enable_skip_one_fallback: true       # try (i, i+2) if (i, i+1) fails
+  min_overlap_ratio: 0.3              # skip pairs with < 30% frame overlap
+  enable_early_exit: true              # BUFFER-X++ early exit for confident multi-scale processing
+  early_exit_min_inliers: 50           # Min inliers for early exit
+  scene_type: "indoor"                 # "indoor" (3DMatch preset) or "outdoor" (KITTI preset)
+  bufferx_weights_dir: "../BUFFER-X/snapshot/threedmatch"  # Desc/best.pth + Pose/best.pth
+  device: "cuda:0"
+
+# --- Phase 4: Global Alignment ---
+# Uses Dijkstra-like BFS preferring higher-quality edges.
+# Loop closure: checks consistency of redundant (non-tree) edges.
+alignment:
+  max_chain_drift_m: 5.0
+  enable_loop_closure: true            # check loop consistency on redundant edges
+
+# --- Phase 5: Fusion ---
+# Confidence filtering: rejects low-confidence DA3 depth predictions.
+# Statistical Outlier Removal (SOR): removes isolated noise points.
+fusion:
+  final_voxel_size: 0.015              # final downsample resolution (meters) — finer for detail
+  export_colors: true
+  tile_size_m: 50.0                    # spatial tile for large scenes
+  max_ram_points: 20000000             # switch to tiled mode above this
+  enable_sor: true                     # statistical outlier removal
+  sor_k: 20                           # k-nearest neighbors for SOR
+  sor_std_ratio: 1.5                   # tighter for better noise removal
+
+# --- Resource Monitoring ---
+resources:
+  vram_headroom_mb: 512
+  ram_headroom_mb: 1024
+  poll_interval_sec: 2.0

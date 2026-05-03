@@ -27,6 +27,7 @@ ENV/
 *.swp
 *.swo
 *~
+test-pipeline/workdir
 
 # OS
 .DS_Store

@@ -13,10 +13,11 @@ twin/
 *.npy
 
 # inputs and models
-images/
+/images/
 *.mp4
 *.mov
 weights/
 runs/
 detection/dataset/
 Depth-Anything-3/
+!docs/data/*.mp4

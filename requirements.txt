@@ -1,0 +1,6 @@
+numpy<2
+scipy
+opencv-python
+numba
+torch<2.9
+depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3

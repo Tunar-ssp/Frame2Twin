@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Frame2Twin</title>
+<style>
+  :root { --ink: #23272a; --paper: #e9eaea; --line: #c9cccd; --camera: #e8ad36; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--paper); color: var(--ink);
+    font: 14px/1.4 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; touch-action: none; display: block; }
+  canvas.measuring { cursor: crosshair; }
+  #bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom));
+    display: flex; background: #fff; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  #bar button { font: inherit; color: inherit; background: none; border: 0; border-left: 1px solid var(--line);
+    height: 44px; padding: 0 16px; white-space: nowrap; cursor: pointer; }
+  #bar button:first-child { border-left: 0; }
+  #bar button:hover { background: #f3f4f4; }
+  #bar button:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
+  #bar button[aria-pressed=true] { background: var(--ink); color: #fff; }
+  #bar button:disabled { color: #8b9193; background: none; cursor: default; }
+  #status { position: fixed; left: 16px; top: calc(14px + env(safe-area-inset-top)); max-width: calc(100vw - 32px); }
+  #status i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px;
+    border: 2px solid #7d8487; }
+  #status.found i { background: var(--camera); border-color: var(--camera); }
+  #distance { position: fixed; left: 0; top: 0; padding: 2px 8px; border-radius: 4px; background: var(--ink);
+    color: #fff; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #scale { position: fixed; right: 16px; top: calc(16px + env(safe-area-inset-top)); text-align: center;
+    border: solid var(--ink); border-width: 0 1.5px 1.5px; font-size: 12px; }
+  [hidden] { display: none !important; }
+  @media (max-width: 480px) { #bar button { padding: 0 11px; } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="status"><i></i><span>Loading the model</span></div>
+<div id="scale" hidden></div>
+<div id="distance" hidden></div>
+<div id="bar">
+  <button id="room">Room</button>
+  <button id="plan">Floor plan</button>
+  <button id="follow" aria-pressed="false" disabled>Camera view</button>
+  <button id="measure" aria-pressed="false">Measure</button>
+</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
+import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
+import { LineMaterial } from "three/addons/lines/LineMaterial.js";
+
+const $ = id => document.getElementById(id);
+const YELLOW = 0xe8ad36, GREY = 0x7d8487, INK = 0x23272a;
+const TRAIL = 300, FRUSTUM = 0.35;
+
+// Photo colours go to the screen as they are.
+THREE.ColorManagement.enabled = false;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0xe9eaea);
+document.body.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+
+const scene = new THREE.Scene();
+const world = new THREE.Group();   // the model has y down, this group turns it the right way up
+scene.add(world);
+const perspective = new THREE.PerspectiveCamera(50, 1, 0.03, 200);
+const flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
+let eye = perspective;
+const controls = new OrbitControls(eye, canvas);
+controls.addEventListener("change", draw);
+controls.addEventListener("start", () => setFollow(false));
+
+// Draws only when something changed, so a phone stays cool.
+let waiting = false;
+function draw() {
+  if (!waiting) { waiting = true; requestAnimationFrame(render); }
+}
+function render() {
+  waiting = false;
+  moveFrustum();
+  if (following) lookFromCamera();
+  placeLabels();
+  renderer.render(scene, eye);
+}
+
+/* model */
+
+const geometry = new THREE.BufferGeometry();
+const points = new THREE.Points(geometry, new THREE.PointsMaterial({ size: 0.02, vertexColors: true }));
+// Only the front of a surface is drawn. From outside you look through the walls and the ceiling.
+const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ vertexColors: true }));
+mesh.visible = false;
+points.frustumCulled = mesh.frustumCulled = false;
+world.add(points, mesh);
+const box = new THREE.Box3();   // the room after the turn of the group
+const upright = new THREE.Quaternion();
+
+async function loadModel() {
+  const reply = await fetch("model.ply");
+  if (!reply.ok) throw new Error("There is no model yet");
+  const reader = reply.body.getReader();
+  let rest = new Uint8Array(0), done = false;
+  async function more() {
+    const part = await reader.read();
+    done = part.done;
+    if (done) return;
+    const joined = new Uint8Array(rest.length + part.value.length);
+    joined.set(rest); joined.set(part.value, rest.length);
+    rest = joined;
+  }
+  let header = "", end = -1;
+  while (end < 0 && !done) {
+    await more();
+    header = new TextDecoder("latin1").decode(rest.subarray(0, 2000));
+    end = header.indexOf("end_header\n");
+  }
+  rest = rest.slice(end + 11);
+  const vertices = +header.match(/element vertex (\d+)/)[1], faces = +header.match(/element face (\d+)/)[1];
+
+  const position = new THREE.BufferAttribute(new Float32Array(vertices * 3), 3);
+  const colour = new THREE.BufferAttribute(new Uint8Array(vertices * 3), 3, true);
+  const index = new THREE.BufferAttribute(new Uint32Array(faces * 3), 1);
+  geometry.setAttribute("position", position);
+  geometry.setAttribute("color", colour);
+
+  // A vertex is 3 floats and 3 colour bytes, a face is the number 3 and 3 ints.
+  await readRows(15, vertices, (view, at, n) => {
+    for (let c = 0; c < 3; c++) {
+      position.array[n * 3 + c] = view.getFloat32(at + c * 4, true);
+      colour.array[n * 3 + c] = view.getUint8(at + 12 + c);
+    }
+  }, (from, to) => {
+    for (const a of [position, colour]) { a.addUpdateRange(from * 3, (to - from) * 3); a.needsUpdate = true; }
+    geometry.setDrawRange(0, to);
+    if (from === 0) { fitRoom(position.array, to); showRoom(); }
+    $("status").lastChild.textContent = `Loading the model, ${Math.round(100 * to / vertices)}%`;
+  });
+  geometry.computeBoundingSphere();   // the clicks need it
+  if (faces) {
+    await readRows(13, faces, (view, at, n) => {
+      for (let c = 0; c < 3; c++) index.array[n * 3 + c] = view.getInt32(at + 1 + c * 4, true);
+    }, () => {});
+    geometry.setIndex(index);
+    geometry.setDrawRange(0, Infinity);
+    mesh.visible = true;
+    points.visible = false;
+  }
+
+  async function readRows(size, total, read, shown) {
+    let n = 0;
+    while (n < total) {
+      const now = Math.min(total - n, Math.floor(rest.length / size)), view = new DataView(rest.buffer, rest.byteOffset);
+      for (let k = 0; k < now; k++) read(view, k * size, n + k);
+      if (now) shown(n, n + now);
+      n += now;
+      rest = rest.subarray(now * size);
+      draw();
+      if (n < total) {
+        if (done) throw new Error("The model file is not complete");
+        await more();
+      }
+    }
+  }
+}
+
+// Turns the walls parallel to the screen and finds the size of the room without the few points far away.
+function fitRoom(array, count) {
+  const sample = [], step = Math.max(1, Math.floor(count / 5000)) * 3;
+  for (let i = 0; i < count * 3; i += step) sample.push(new THREE.Vector3().fromArray(array, i).applyQuaternion(upright));
+  const range = values => {
+    values.sort((a, b) => a - b);
+    return [values[Math.floor(values.length * 0.01)], values[Math.floor(values.length * 0.99)]];
+  };
+  const turned = degrees => {
+    const turn = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), degrees * Math.PI / 180);
+    const moved = sample.map(p => p.clone().applyQuaternion(turn));
+    const [x, y, z] = ["x", "y", "z"].map(c => range(moved.map(p => p[c])));
+    return { turn, x, y, z, wide: x[1] - x[0], deep: z[1] - z[0] };
+  };
+  let best = turned(0);
+  for (let degrees = 3; degrees < 90; degrees += 3) {
+    const next = turned(degrees);
+    if (next.wide * next.deep < best.wide * best.deep) best = next;
+  }
+  if ((best.wide < best.deep) === (innerWidth > innerHeight)) {
+    best = turned(best.turn.y > 0 ? Math.round(2 * Math.asin(best.turn.y) * 180 / Math.PI) + 90 : 90);
+  }
+  world.quaternion.copy(best.turn).multiply(upright);
+  box.min.set(best.x[0], best.y[0], best.z[0]);
+  box.max.set(best.x[1], best.y[1], best.z[1]);
+}
+
+/* views */
+
+function look(camera, position, target) {
+  eye = controls.object = camera;
+  controls.enableRotate = camera === perspective;
+  controls.mouseButtons.LEFT = camera === perspective ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+  controls.touches.ONE = camera === perspective ? THREE.TOUCH.ROTATE : THREE.TOUCH.PAN;
+  camera.position.copy(position);
+  controls.target.copy(target);
+  $("scale").hidden = camera !== flat;
+  resize();
+  controls.update();
+  draw();
+}
+
+function roomBox() {
+  return { centre: box.getCenter(new THREE.Vector3()), size: box.getSize(new THREE.Vector3()) };
+}
+
+function showRoom() {
+  setFollow(false);
+  const { centre, size } = roomBox();
+  const wide = Math.min(1, innerWidth / innerHeight);
+  perspective.fov = 45;
+  const far = size.length() / 2 / Math.tan(perspective.fov / 2 * Math.PI / 180) / wide * 0.75;
+  const from = new THREE.Vector3(0.35, 0.8, 0.75).normalize().multiplyScalar(far);
+  look(perspective, from.add(centre), centre);
+}
+
+let planWidth = 1, planHeight = 1;
+function showPlan() {
+  setFollow(false);
+  const { centre, size } = roomBox();
+  planWidth = size.x * 1.15; planHeight = size.z * 1.15;
+  flat.zoom = 1;
+  look(flat, centre.clone().add(new THREE.Vector3(0, size.y + 20, 0.0001)), centre);
+}
+
+let following = false;
+function setFollow(on) {
+  if (following && !on) controls.target.copy(eye.getWorldDirection(new THREE.Vector3())).add(eye.position);
+  following = on;
+  $("follow").setAttribute("aria-pressed", on);
+  live.visible = shown && !on;
+}
+
+function resize() {
+  const aspect = innerWidth / innerHeight;
+  renderer.setSize(innerWidth, innerHeight);
+  perspective.aspect = aspect;
+  perspective.updateProjectionMatrix();
+  const h = Math.max(planHeight, planWidth / aspect) / 2;
+  flat.top = h; flat.bottom = -h; flat.right = h * aspect; flat.left = -h * aspect;
+  flat.updateProjectionMatrix();
+  draw();
+}
+addEventListener("resize", resize);
+
+/* live camera */
+
+function lines(color, width) {
+  const line = new LineSegments2(new LineSegmentsGeometry(),
+    new LineMaterial({ color, linewidth: width, depthTest: false, transparent: true }));
+  line.frustumCulled = false;
+  line.renderOrder = 2;
+  return line;
+}
+const live = new THREE.Group();
+const frustum = lines(YELLOW, 3), trail = lines(YELLOW, 2);
+const glass = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial(
+  { color: YELLOW, opacity: 0.35, transparent: true, side: THREE.DoubleSide, depthTest: false }));
+glass.frustumCulled = false;
+glass.renderOrder = 1;
+live.add(frustum, glass);
+live.visible = false;
+trail.visible = false;
+world.add(live, trail);
+
+let shown = false, wasFound = false, last = null, trailPoints = [], cameraFov = 50, cameraAspect = 4 / 3;
+const goal = { position: new THREE.Vector3(), turn: new THREE.Quaternion() };
+
+function shapeFrustum(K, size) {
+  const [w, h] = size, corner = (u, v) =>
+    [(u - K[2]) / K[0] * FRUSTUM, (v - K[5]) / K[4] * FRUSTUM, FRUSTUM];
+  const c = [corner(0, 0), corner(w, 0), corner(w, h), corner(0, h)], o = [0, 0, 0];
+  frustum.geometry.setPositions([0, 1, 2, 3].flatMap(i => [...o, ...c[i], ...c[i], ...c[(i + 1) % 4]]));
+  glass.geometry.setAttribute("position", new THREE.Float32BufferAttribute(
+    [c[0], c[1], c[2], c[0], c[2], c[3]].flat(), 3));
+  cameraFov = 2 * Math.atan(h / 2 / K[4]) * 180 / Math.PI;
+  cameraAspect = w / h;
+}
+shapeFrustum([500, 0, 320, 0, 500, 240], [640, 480]);
+
+function onPose({ c2w, K, size, ok, info }) {
+  $("status").className = ok ? "found" : "";
+  $("status").lastChild.textContent = (ok ? "Camera found" : "Camera lost") + (info ? ", " + info : "");
+  const colour = ok ? YELLOW : GREY;
+  frustum.material.color.set(colour);
+  glass.material.color.set(colour);
+  if (K && size) shapeFrustum(K, size);
+  if (ok) {
+    const m = new THREE.Matrix4().set(...c2w);
+    m.decompose(goal.position, goal.turn, new THREE.Vector3());
+    if (!shown) { live.position.copy(goal.position); live.quaternion.copy(goal.turn); }
+    shown = true;
+    $("follow").disabled = false;
+    live.visible = !following;
+    const here = goal.position.toArray();
+    if (wasFound) {   // the trail has a gap where the camera was lost
+      trailPoints.push([...last, ...here]);
+      trailPoints = trailPoints.slice(-TRAIL);
+      trail.geometry.dispose();
+      trail.geometry = new LineSegmentsGeometry().setPositions(trailPoints.flat());
+      trail.visible = true;
+    }
+    last = here;
+  }
+  wasFound = ok;
+  draw();
+}
+
+// Moves a part of the way in every picture, so the camera glides between two positions.
+function moveFrustum() {
+  live.position.lerp(goal.position, 0.25);
+  live.quaternion.slerp(goal.turn, 0.25);
+  const left = live.position.distanceTo(goal.position) + live.quaternion.angleTo(goal.turn);
+  if (left > 0.001) draw();
+}
+
+function lookFromCamera() {
+  live.updateWorldMatrix(true, false);
+  live.getWorldPosition(perspective.position);
+  live.getWorldQuaternion(perspective.quaternion);
+  perspective.rotateX(Math.PI);   // three.js looks along -z with y up
+  const half = Math.tan(cameraFov * Math.PI / 360) * Math.max(1, cameraAspect / perspective.aspect);
+  perspective.fov = Math.atan(half) * 360 / Math.PI;
+  perspective.updateProjectionMatrix();
+}
+
+/* distance between two clicks */
+
+let measuring = false, picked = [];
+const round = document.createElement("canvas").getContext("2d");
+round.canvas.width = round.canvas.height = 32;
+round.fillStyle = "#fff";
+round.strokeStyle = "#23272a";
+round.lineWidth = 8;
+round.arc(16, 16, 11, 0, 7);
+round.fill();
+round.stroke();
+const dots = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 12,
+  map: new THREE.CanvasTexture(round.canvas), sizeAttenuation: false, depthTest: false, transparent: true }));
+const ruler = lines(INK, 2.5);
+dots.frustumCulled = ruler.visible = false;
+dots.renderOrder = 3;
+scene.add(dots, ruler);
+
+function setPicked(list) {
+  picked = list;
+  dots.geometry.setAttribute("position", new THREE.Float32BufferAttribute(picked.flatMap(p => p.toArray()), 3));
+  dots.visible = picked.length > 0;
+  ruler.visible = picked.length === 2;
+  if (ruler.visible) {
+    ruler.geometry.setPositions(picked.flatMap(p => p.toArray()));
+    $("distance").textContent = picked[0].distanceTo(picked[1]).toFixed(2) + " m";
+  }
+  draw();
+}
+
+let pressed = null;
+canvas.addEventListener("pointerdown", e => { pressed = e.isPrimary ? [e.clientX, e.clientY] : null; });
+canvas.addEventListener("pointerup", e => {
+  if (!measuring || !pressed || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 6) return;
+  const ray = new THREE.Raycaster();
+  ray.params.Points.threshold = 0.02;
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), eye);
+  const hit = ray.intersectObject(mesh.visible ? mesh : points)[0];
+  if (hit) setPicked(picked.length === 2 ? [hit.point] : [...picked, hit.point]);
+});
+
+function placeLabels() {
+  const label = $("distance");
+  label.hidden = picked.length < 2;
+  if (!label.hidden) {
+    const p = picked[0].clone().add(picked[1]).multiplyScalar(0.5).project(eye);
+    label.hidden = Math.abs(p.z) > 1;
+    label.style.transform = `translate(${(p.x + 1) / 2 * innerWidth}px, ${(1 - p.y) / 2 * innerHeight}px) translate(-50%, -140%)`;
+  }
+  if (eye === flat) {
+    const metre = innerWidth / (flat.right - flat.left) * flat.zoom;
+    const length = [0.1, 0.5, 1, 2, 5, 10, 50].find(m => m * metre > 50) || 100;
+    $("scale").style.width = length * metre + "px";
+    $("scale").textContent = length + " m";
+  }
+}
+
+/* start */
+
+$("room").onclick = showRoom;
+$("plan").onclick = showPlan;
+$("follow").onclick = () => {
+  if (following) return showRoom();
+  look(perspective, perspective.position, controls.target);
+  setFollow(true);
+  draw();
+};
+$("measure").onclick = () => {
+  measuring = !measuring;
+  $("measure").setAttribute("aria-pressed", measuring);
+  canvas.classList.toggle("measuring", measuring);
+  if (!measuring) setPicked([]);
+};
+
+const events = new EventSource("events");
+upright.set(1, 0, 0, 0);   // half a turn around x
+resize();
+events.onmessage = e => onPose(JSON.parse(e.data));
+try {
+  await loadModel();
+  fitRoom(geometry.attributes.position.array, geometry.attributes.position.count);
+  showRoom();
+  if (!shown) $("status").lastChild.textContent = "No live camera";
+} catch (error) {
+  $("status").lastChild.textContent = error.message;
+  throw error;
+}
+events.onerror = () => {
+  $("status").className = "";
+  $("status").lastChild.textContent = "The program that shows this page has stopped";
+};
+</script>
+</body>
+</html>

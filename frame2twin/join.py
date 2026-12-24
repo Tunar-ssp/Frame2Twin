@@ -24,7 +24,7 @@ LOOPS_PER_CHUNK = 5   # most similar chunks to test for each chunk
 MIN_MATCHES = 25      # a loop needs this many matches that agree
 TOLERANCE = 0.04      # 3D error of a good match, relative to the usual depth
 LOOP_WEIGHT = 0.1     # a loop is about three times less exact than a link between neighbours
-LOOP_ERROR = 0.02     # loops that disagree more than this (relative to the depth) are doubted
+ERROR = 0.03          # links that disagree more than this (relative to the depth) are doubted
 
 
 def make_link(a, b, S, points):
@@ -196,17 +196,20 @@ def optimise(places, links, loops, depths):
     depth = depths[a][:, None, None]
     index = np.concatenate([a[:, None] * 7 + np.arange(7), b[:, None] * 7 + np.arange(7)], 1)
     rows, cols = np.repeat(index, 14, 1).ravel(), np.tile(index, (1, 14)).ravel()
-    for step in range(30):
+    for step in range(40):
         # the points of b, seen from chunk a, against where chunk a has them
         world = np.einsum("nij,nkj->nki", places[b, :3, :3], in_b) + places[b, None, :3, 3]
         back = np.linalg.inv(places[a])
         r = np.einsum("nij,nkj->nki", back[:, :3, :3], world) + back[:, None, :3, 3] - in_a
         J = np.einsum("nij,nkjl->nkil", back[:, :3, :3], move_by(world))
         r, J = r / depth, np.concatenate([-J, J], 3) / depth[..., None]
-        # wrong loops lose their weight; we get stricter while the model gets better
-        limit = max(LOOP_ERROR, 0.3 * 0.7 ** step)
-        w = LOOP_WEIGHT / (1 + (r ** 2).sum(2).mean(1) / limit ** 2)
-        w[:len(links)] = 1
+        # At first everything counts, so a wrong link cannot win only because it was first.
+        # Then we get stricter, and links and loops that do not fit the others lose their weight.
+        error = (r ** 2).sum(2).mean(1)
+        limit = max(1.0 * 0.8 ** step, ERROR) ** 2
+        w = (limit / (limit + error)) ** 2
+        if limit == ERROR ** 2:
+            w[len(links):] *= LOOP_WEIGHT
         r, J = r.reshape(m, -1), J.reshape(m, -1, 14)
         H = np.einsum("n,nki,nkj->nij", w, J, J).ravel()
         g = np.einsum("n,nki,nk->ni", w, J, r).ravel()
@@ -215,6 +218,9 @@ def optimise(places, links, loops, depths):
         change = -spsolve(H[7:, 7:], g[7:]).reshape(-1, 7)
         for i, c in enumerate(change, 1):
             places[i] = make_pose(cv2.Rodrigues(c[3:6])[0], c[:3], np.exp(c[6])) @ places[i]
+    wrong = [f"{i}-{j}" for i, j, e in zip(a, b, error[:len(links)]) if e > (5 * ERROR) ** 2]
+    if wrong:
+        print("corrected wrong links between chunks:", ", ".join(wrong))
     return places
 
 

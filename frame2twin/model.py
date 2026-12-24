@@ -49,6 +49,31 @@ def pixel_weights(depth, sure, K):
     return out
 
 
+@njit(cache=True, parallel=True)
+def believable(n, others, depth, K, c2w):
+    """False where more photos look through the surface of photo n than see it at the same place."""
+    h, w = depth.shape[1:]
+    same, through = np.zeros((h, w), np.int32), np.zeros((h, w), np.int32)
+    for m in others:
+        T = np.linalg.inv(c2w[m]) @ c2w[n]
+        for v in prange(h):
+            for u in range(w):
+                z = depth[n, v, u]
+                if z <= 0:
+                    continue
+                x, y = (u - K[n, 0, 2]) / K[n, 0, 0] * z, (v - K[n, 1, 2]) / K[n, 1, 1] * z
+                deep = T[2, 0] * x + T[2, 1] * y + T[2, 2] * z + T[2, 3]
+                if deep <= 0.05:
+                    continue
+                a = (T[0, 0] * x + T[0, 1] * y + T[0, 2] * z + T[0, 3]) / deep * K[m, 0, 0] + K[m, 0, 2]
+                b = (T[1, 0] * x + T[1, 1] * y + T[1, 2] * z + T[1, 3]) / deep * K[m, 1, 1] + K[m, 1, 2]
+                if 0 <= a < w - 1 and 0 <= b < h - 1:
+                    off = depth[m, int(np.rint(b)), int(np.rint(a))] - deep
+                    same[v, u] += abs(off) < 0.03 * deep
+                    through[v, u] += off > 0.06 * deep
+    return same >= through
+
+
 @njit(cache=True)
 def find_blocks(table, depth, weight, K, c2w, size, band):
     """Walks along the rays of the photo. Adds blocks near the surface, returns all blocks on the way."""
@@ -198,11 +223,12 @@ def drop_islands(points, colours, faces, voxel, min_area):
 
 
 @njit(cache=True, parallel=True)
-def add_colours(points, sums, image, depth, weight, K, c2w):
-    """Gives every point its colour in this photo, if nothing stands in front of it."""
+def see_points(points, image, depth, weight, K, c2w):
+    """Colour of every point in this photo and how good it is, 0 if something stands in front of it."""
     h, w = depth.shape
     R, t = c2w[:3, :3], c2w[:3, 3]
     grow_u, grow_v = image.shape[1] / w, image.shape[0] / h
+    seen = np.zeros((len(points), 4), np.float32)
     for n in prange(len(points)):
         x, y, z = points[n, 0] - t[0], points[n, 1] - t[1], points[n, 2] - t[2]
         deep = R[0, 2] * x + R[1, 2] * y + R[2, 2] * z
@@ -215,8 +241,6 @@ def add_colours(points, sums, image, depth, weight, K, c2w):
         column, row = int(np.rint(u)), int(np.rint(v))
         if weight[row, column] == 0 or abs(depth[row, column] - deep) > 0.03 + 0.02 * deep:
             continue
-        # the 4th power: the best photos decide, the others hardly count
-        good = weight[row, column] ** 4
         a = min((u + 0.5) * grow_u - 0.5, image.shape[1] - 1.001)
         b = min((v + 0.5) * grow_v - 0.5, image.shape[0] - 1.001)
         i, j = int(b), int(a)
@@ -224,8 +248,9 @@ def add_colours(points, sums, image, depth, weight, K, c2w):
         for c in range(3):
             top = image[i, j, c] * (1 - a) + image[i, j + 1, c] * a
             low = image[i + 1, j, c] * (1 - a) + image[i + 1, j + 1, c] * a
-            sums[n, c] += good * (top * (1 - b) + low * b)
-        sums[n, 3] += good
+            seen[n, c] = top * (1 - b) + low * b
+        seen[n, 3] = weight[row, column]
+    return seen
 
 
 def paint(store, points, colours):
@@ -234,9 +259,18 @@ def paint(store, points, colours):
     for depth, weight, image, K, c2w in photos(store):
         small = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), depth.shape[::-1], interpolation=cv2.INTER_AREA)
         sharp = np.sqrt(cv2.Laplacian(small, cv2.CV_32F).var())
-        add_colours(points, sums, image, depth, weight * np.float32(sharp / 20), K, c2w)
-    seen = sums[:, 3] > 0
-    colours[seen] = np.rint(sums[seen, :3] / sums[seen, 3:])
+        seen = see_points(points, image, depth, weight, K, c2w)
+        ids = np.flatnonzero(seen[:, 3])
+        if len(ids) < 100:
+            continue
+        # a phone changes the brightness all the time, so bring every photo to the average colours
+        light = np.median((colours[ids] + 5.0) / (seen[ids, :3] + 5), axis=0)
+        # the 4th power: the best photos decide, the others hardly count
+        good = (seen[ids, 3:].astype(float) * sharp / 20) ** 4
+        sums[ids, :3] += good * seen[ids, :3] * light
+        sums[ids, 3:] += good
+    done = sums[:, 3] > 0
+    colours[done] = np.clip(np.rint(sums[done, :3] / sums[done, 3:]), 0, 255)
     return colours
 
 
@@ -270,11 +304,16 @@ def photos(store):
         typical = np.median(sure[chunk["depth"] > 0])
         # a typical pixel gets 1, also when the model is equally sure of everything
         sure = np.clip(sure / typical, 0, 2) if typical > 0 else np.ones_like(sure)
-        for i in np.flatnonzero(cams["chunk"] == number):
-            depth = chunk["depth"][cams["row"][i]].astype(np.float32) * np.float32(cams["scale"][i])
+        mine = np.flatnonzero(cams["chunk"] == number)
+        depths = chunk["depth"][cams["row"][mine]].astype(np.float32)
+        depths *= cams["scale"][mine, None, None].astype(np.float32)
+        for n, i in enumerate(mine):
+            others = np.array([m for m in range(len(mine)) if m != n and abs(m - n) <= 4], np.int64)
+            weight = pixel_weights(depths[n], sure[cams["row"][i]], cams["K"][i])
+            if len(others):
+                weight *= believable(n, others, depths, cams["K"][mine], cams["c2w"][mine])
             image = cv2.cvtColor(cv2.imread(images[cams["ids"][i]]), cv2.COLOR_BGR2RGB)
-            K, c2w = cams["K"][i], cams["c2w"][i]
-            yield depth, pixel_weights(depth, sure[cams["row"][i]], K), image, K, c2w
+            yield depths[n], weight, image, cams["K"][i], cams["c2w"][i]
 
 
 def fuse(store, path, voxel, band):

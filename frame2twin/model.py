@@ -197,6 +197,49 @@ def drop_islands(points, colours, faces, voxel, min_area):
     return points[keep], colours[keep], new_id[faces[keep[faces[:, 0]]]].astype(np.int32)
 
 
+@njit(cache=True, parallel=True)
+def add_colours(points, sums, image, depth, weight, K, c2w):
+    """Gives every point its colour in this photo, if nothing stands in front of it."""
+    h, w = depth.shape
+    R, t = c2w[:3, :3], c2w[:3, 3]
+    grow_u, grow_v = image.shape[1] / w, image.shape[0] / h
+    for n in prange(len(points)):
+        x, y, z = points[n, 0] - t[0], points[n, 1] - t[1], points[n, 2] - t[2]
+        deep = R[0, 2] * x + R[1, 2] * y + R[2, 2] * z
+        if deep < 0.05:
+            continue
+        u = (R[0, 0] * x + R[1, 0] * y + R[2, 0] * z) / deep * K[0, 0] + K[0, 2]
+        v = (R[0, 1] * x + R[1, 1] * y + R[2, 1] * z) / deep * K[1, 1] + K[1, 2]
+        if not (0 <= u < w - 1 and 0 <= v < h - 1):
+            continue
+        column, row = int(np.rint(u)), int(np.rint(v))
+        if weight[row, column] == 0 or abs(depth[row, column] - deep) > 0.03 + 0.02 * deep:
+            continue
+        # the 4th power: the best photos decide, the others hardly count
+        good = weight[row, column] ** 4
+        a = min((u + 0.5) * grow_u - 0.5, image.shape[1] - 1.001)
+        b = min((v + 0.5) * grow_v - 0.5, image.shape[0] - 1.001)
+        i, j = int(b), int(a)
+        b, a = b - i, a - j
+        for c in range(3):
+            top = image[i, j, c] * (1 - a) + image[i, j + 1, c] * a
+            low = image[i + 1, j, c] * (1 - a) + image[i + 1, j + 1, c] * a
+            sums[n, c] += good * (top * (1 - b) + low * b)
+        sums[n, 3] += good
+
+
+def paint(store, points, colours):
+    """Colours from the full photos. They have far more detail than the voxels."""
+    sums = np.zeros((len(points), 4))
+    for depth, weight, image, K, c2w in photos(store):
+        small = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), depth.shape[::-1], interpolation=cv2.INTER_AREA)
+        sharp = np.sqrt(cv2.Laplacian(small, cv2.CV_32F).var())
+        add_colours(points, sums, image, depth, weight * np.float32(sharp / 20), K, c2w)
+    seen = sums[:, 3] > 0
+    colours[seen] = np.rint(sums[seen, :3] / sums[seen, 3:])
+    return colours
+
+
 def write_ply(path, points, colours, faces):
     vertex = np.empty(len(points), [("p", "<f4", 3), ("c", "u1", 3)])
     vertex["p"], vertex["c"] = points, colours
@@ -218,11 +261,9 @@ def open_scratch(path, dtype, *shape):
     return np.asarray(np.memmap(path, dtype, mode, shape=shape))
 
 
-def fuse(store, path, voxel, band):
+def photos(store):
+    """Goes over the photos: depth in metres, how good each pixel is, the photo and its camera."""
     cams, images = store.load_cameras(), store.load_frames()
-    width, height = cams["size"]
-    table = Dict.empty(types.int64, types.int64)
-    voxels = open_scratch(path, np.float32, 4096, B ** 3, 6)
     for number in np.unique(cams["chunk"]):
         chunk = store.load_chunk(number, ["depth", "conf"])
         sure = chunk["conf"].astype(np.float32) - 1
@@ -231,22 +272,28 @@ def fuse(store, path, voxel, band):
         sure = np.clip(sure / typical, 0, 2) if typical > 0 else np.ones_like(sure)
         for i in np.flatnonzero(cams["chunk"] == number):
             depth = chunk["depth"][cams["row"][i]].astype(np.float32) * np.float32(cams["scale"][i])
-            colour = cv2.cvtColor(cv2.imread(images[cams["ids"][i]]), cv2.COLOR_BGR2RGB)
-            colour = cv2.resize(colour, (int(width), int(height)), interpolation=cv2.INTER_AREA)
+            image = cv2.cvtColor(cv2.imread(images[cams["ids"][i]]), cv2.COLOR_BGR2RGB)
             K, c2w = cams["K"][i], cams["c2w"][i]
-            weight = pixel_weights(depth, sure[cams["row"][i]], K)
-            keys = find_blocks(table, depth, weight, K, c2w, voxel * B, band)
-            if len(table) > len(voxels):
-                voxels = open_scratch(path, np.float32, len(table) * 2, B ** 3, 6)
-            add_photo(voxels, table, keys, depth, weight, colour, K, c2w, voxel, band)
+            yield depth, pixel_weights(depth, sure[cams["row"][i]], K), image, K, c2w
+
+
+def fuse(store, path, voxel, band):
+    table = Dict.empty(types.int64, types.int64)
+    voxels = open_scratch(path, np.float32, 4096, B ** 3, 6)
+    for depth, weight, image, K, c2w in photos(store):
+        colour = cv2.resize(image, depth.shape[::-1], interpolation=cv2.INTER_AREA)
+        keys = find_blocks(table, depth, weight, K, c2w, voxel * B, band)
+        if len(table) > len(voxels):
+            voxels = open_scratch(path, np.float32, len(table) * 2, B ** 3, 6)
+        add_photo(voxels, table, keys, depth, weight, colour, K, c2w, voxel, band)
     return voxels, table
 
 
-def build(store, voxel=0.02, min_weight=0.1, min_area=0.05):
+def build(store, voxel=0.01, min_weight=0.1, min_area=0.05):
     """Writes store.model and returns the number of points and triangles.
     min_weight 1 is one good photo from 1 m, 0.1 is one from 3 m."""
     with TemporaryDirectory(dir=store.folder) as folder:
-        voxels, table = fuse(store, Path(folder) / "voxels", voxel, band=4 * voxel)
+        voxels, table = fuse(store, Path(folder) / "voxels", voxel, band=max(4 * voxel, 0.06))
         keys = np.array(list(table.keys()))
         ids = open_scratch(Path(folder) / "ids", np.int32, len(keys), B ** 3)  # 0 = no vertex
         parts = [keys[i:i + 1024] for i in range(0, len(keys), 1024)]
@@ -261,5 +308,5 @@ def build(store, voxel=0.02, min_weight=0.1, min_area=0.05):
         faces = np.concatenate([make_faces(voxels, table, part, ids) for part in parts])
         del voxels, ids
     points, colours, faces = drop_islands(np.concatenate(points), np.concatenate(colours), faces, voxel, min_area)
-    write_ply(store.model, points, colours, faces)
+    write_ply(store.model, points, paint(store, points, colours), faces)
     return len(points), len(faces)

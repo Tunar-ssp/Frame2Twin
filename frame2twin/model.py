@@ -15,6 +15,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 B = 8  # voxels on one side of a block
+FAR = 6.0  # metres, depth behind this is too rough to use
 # Every voxel keeps 6 sums: weight, weight * distance, colour weight, colour weight * (r, g, b)
 
 
@@ -256,7 +257,7 @@ def see_points(points, image, depth, weight, K, c2w):
 def paint(store, points, colours):
     """Colours from the full photos. They have far more detail than the voxels."""
     sums = np.zeros((len(points), 4))
-    for depth, weight, image, K, c2w in photos(store):
+    for depth, weight, image, K, c2w in photos(store, "colours", 500):
         small = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), depth.shape[::-1], interpolation=cv2.INTER_AREA)
         sharp = np.sqrt(cv2.Laplacian(small, cv2.CV_32F).var())
         seen = see_points(points, image, depth, weight, K, c2w)
@@ -295,9 +296,12 @@ def open_scratch(path, dtype, *shape):
     return np.asarray(np.memmap(path, dtype, mode, shape=shape))
 
 
-def photos(store):
-    """Goes over the photos: depth in metres, how good each pixel is, the photo and its camera."""
+def photos(store, name, most):
+    """Goes over the photos, not more than `most` of them: depth in metres, how good each pixel is,
+    the photo and its camera."""
     cams, images = store.load_cameras(), store.load_frames()
+    use = np.arange(len(cams["ids"])) % (len(cams["ids"]) // most + 1) == 0
+    done = 0
     for number in np.unique(cams["chunk"]):
         chunk = store.load_chunk(number, ["depth", "conf"])
         sure = chunk["conf"].astype(np.float32) - 1
@@ -307,7 +311,13 @@ def photos(store):
         mine = np.flatnonzero(cams["chunk"] == number)
         depths = chunk["depth"][cams["row"][mine]].astype(np.float32)
         depths *= cams["scale"][mine, None, None].astype(np.float32)
+        depths[depths > FAR] = 0
         for n, i in enumerate(mine):
+            if not use[i]:
+                continue
+            done += 1
+            if done % 100 == 0:
+                print(f"{name}: {done} of {use.sum()} photos")
             others = np.array([m for m in range(len(mine)) if m != n and abs(m - n) <= 4], np.int64)
             weight = pixel_weights(depths[n], sure[cams["row"][i]], cams["K"][i])
             if len(others):
@@ -319,7 +329,7 @@ def photos(store):
 def fuse(store, path, voxel, band):
     table = Dict.empty(types.int64, types.int64)
     voxels = open_scratch(path, np.float32, 4096, B ** 3, 6)
-    for depth, weight, image, K, c2w in photos(store):
+    for depth, weight, image, K, c2w in photos(store, "model", 2000):
         colour = cv2.resize(image, depth.shape[::-1], interpolation=cv2.INTER_AREA)
         keys = find_blocks(table, depth, weight, K, c2w, voxel * B, band)
         if len(table) > len(voxels):

@@ -122,7 +122,7 @@ def measure_chunks(store, photos):
         store.save_chunk(number, **chunk)
 
 
-def run(store, model="depth-anything/DA3-LARGE-1.1", length=16, shared=4):
+def run(store, model="depth-anything/DA3-LARGE-1.1", length=20, shared=8):
     photos = store.load_frames()
     start_or_resume(store, photos, model=model, length=length, shared=shared)
     make_chunks(store, photos, model, length, shared)

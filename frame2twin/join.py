@@ -9,6 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import cv2
+import networkx as nx
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import spsolve
@@ -218,10 +219,28 @@ def optimise(places, links, loops, depths):
         change = -spsolve(H[7:, 7:], g[7:]).reshape(-1, 7)
         for i, c in enumerate(change, 1):
             places[i] = make_pose(cv2.Rodrigues(c[3:6])[0], c[:3], np.exp(c[6])) @ places[i]
-    wrong = [f"{i}-{j}" for i, j, e in zip(a, b, error[:len(links)]) if e > (5 * ERROR) ** 2]
-    if wrong:
-        print("corrected wrong links between chunks:", ", ".join(wrong))
-    return places
+    return places, trusted_chunks(n, a, b, error)
+
+
+def trusted_chunks(n, a, b, error):
+    """A chunk is trusted when it is tied to the others in more than one way. One that hangs on a
+    single link, while another link says it is wrong, is left out: a missing wall is better
+    than a second one in the wrong place."""
+    good = error < (3 * ERROR) ** 2
+    ties = nx.Graph()
+    ties.add_nodes_from(range(n))
+    ties.add_edges_from(zip(a[good], b[good]))
+    strong = ties.copy()
+    strong.remove_edges_from(list(nx.bridges(ties)))
+    groups = list(nx.connected_components(strong))
+    main = max(groups, key=len)
+    doubted = set(a[~good]) | set(b[~good])
+    for group in groups:
+        if group is not main and group & doubted:
+            ties.remove_nodes_from(group)
+    trusted = np.zeros(n, bool)
+    trusted[list(nx.node_connected_component(ties, min(main)))] = True
+    return trusted
 
 
 def find_normals(depth, K, c2w):
@@ -265,7 +284,8 @@ def join(store, scale_by=1.0, close_loops=True):
     count = len(store.chunk_paths())
     close_loops = close_loops and count > 2
     sift = cv2.SIFT_create(FEATURES)
-    links, loops, depths, normals, metres, best = [], [], [], [], [], {}
+    links, loops, depths, normals, metres = [], [], [], [], []
+    seen = defaultdict(list)
     with tempfile.TemporaryDirectory() as folder:
         files = [Path(folder) / f"{number}.npz" for number in range(count)]
         before = None
@@ -278,8 +298,7 @@ def join(store, scale_by=1.0, close_loops=True):
             for row, i in enumerate(chunk["ids"]):
                 # a shared photo is taken from the chunk where it is further from the ends
                 margin = min(row, len(chunk["ids"]) - 1 - row)
-                if i not in best or margin > best[i][0]:
-                    best[i] = margin, number, row, chunk["c2w"][row], chunk["K"][row]
+                seen[i].append((margin, number, row, chunk["c2w"][row], chunk["K"][row]))
                 if row % 4 == 0:
                     found = find_normals(chunk["depth"][row], chunk["K"][row], chunk["c2w"][row])
                     normals.append((number, found))
@@ -293,21 +312,24 @@ def join(store, scale_by=1.0, close_loops=True):
     for _, _, in_a, in_b in links:
         places.append(places[-1] @ fit_sim3(in_b, in_a))
     places = np.array(places)
+    fits = np.ones(count, bool)
     if loops:
-        places = optimise(places, links, loops, np.array(depths))
+        places, fits = optimise(places, links, loops, np.array(depths))
     grow = np.array([scale_of(S) for S in places])
-    print(f"{count} chunks joined, {len(loops)} loops")
+    print(f"{fits.sum()} of {count} chunks joined, {len(loops)} loops")
 
+    best = {i: [s for s in all_seen if fits[s[1]]] for i, all_seen in seen.items()}
+    best = {i: max(good, key=lambda s: s[0]) for i, good in best.items() if good}
     ids = np.array(sorted(best))
     _, chunk, row, c2w, K = (np.array(x) for x in zip(*(best[i] for i in ids)))
     c2w = np.array([move_camera(places[c], T) for c, T in zip(chunk, c2w)])
-    normals = np.concatenate([n @ places[c][:3, :3].T / grow[c] for c, n in normals])
+    normals = np.concatenate([n @ places[c][:3, :3].T / grow[c] for c, n in normals if fits[c]])
     c2w = make_pose(turn_level(normals, c2w), np.zeros(3)) @ c2w
 
     # each chunk has its own guess of the real size, the median of all is safer than any of them,
     # but if the model is wrong about the whole room, only scale_by can fix it
     metres = np.array(metres)
-    known = ~np.isnan(metres)
+    known = ~np.isnan(metres) & fits
     unit = scale_by
     if known.any():
         unit *= weighted_median(metres[known] / grow[known], np.bincount(chunk, minlength=count)[known])

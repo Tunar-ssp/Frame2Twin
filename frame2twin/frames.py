@@ -6,6 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+MOVE = 0.04     # a new photo is taken when the picture moved this part of its width
 SAME = 3.0      # mean gray difference (0-255) below this: the camera did not move
 BLURRED = 0.2   # a photo with less than this part of its neighbours' sharpness is dropped
 
@@ -24,6 +25,18 @@ def look_at(image):
     return cv2.Laplacian(gray, cv2.CV_64F).var(), tiny
 
 
+def moved(old, new):
+    """How far the picture moved between two small gray photos, as a part of the width."""
+    points = cv2.goodFeaturesToTrack(old, 200, 0.01, 8)
+    if points is None:
+        return 1.0
+    after, ok, _ = cv2.calcOpticalFlowPyrLK(old, new, points, None)
+    ok = ok.ravel() == 1
+    if ok.mean() < 0.5:
+        return 1.0
+    return np.median(np.linalg.norm(after[ok] - points[ok], axis=-1)) / old.shape[1]
+
+
 def crop_to(image, shape):
     """Cuts the middle out, so that all photos have the same shape (height / width)."""
     h, w = image.shape[:2]
@@ -33,7 +46,8 @@ def crop_to(image, shape):
 
 
 def from_video(path, fps):
-    """The sharpest frame of every 1/fps seconds."""
+    """The sharpest frame of every 1/fps seconds, if the camera moved enough since the last one.
+    Photos from almost the same place do not help to see depth."""
     video = cv2.VideoCapture(str(path))
     if not video.isOpened():
         raise ValueError(f"cannot open {path}")
@@ -48,8 +62,9 @@ def from_video(path, fps):
                 best = sharp, tiny, image
             number += 1
         if best and (not ok or number % window == 0):
-            if last is None or np.abs(best[1] - last).mean() > SAME:
-                last = best[1]
+            gray = shrink(cv2.cvtColor(best[2], cv2.COLOR_BGR2GRAY), 320)
+            if last is None or moved(last, gray) > MOVE:
+                last = gray
                 yield best[2]
             best = None
         if not ok:
@@ -80,7 +95,7 @@ def from_folder(folder):
         yield image if shape == (h, w) else crop_to(image, h / w)
 
 
-def pick_frames(source, store, fps=2.0, max_side=1600):
+def pick_frames(source, store, fps=5.0, max_side=1600):
     source = Path(source)
     folder = store.folder / "photos"
     if source.resolve() == folder.resolve():

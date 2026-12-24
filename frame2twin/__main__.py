@@ -65,7 +65,7 @@ def main():
     p = commands.add_parser("build", help="make a 3D model from a video or a folder of photos")
     p.add_argument("source")
     p.add_argument("twin", help="folder for the result")
-    p.add_argument("--fps", type=float, default=2, help="photos taken from one second of video")
+    p.add_argument("--fps", type=float, default=5, help="at most this many photos from one second of video")
     p.add_argument("--voxel", type=float, default=0.01, help="detail of the model in metres")
     p.add_argument("--scale-by", type=float, default=1,
                    help="correct the size: a real length / the same length in the model")

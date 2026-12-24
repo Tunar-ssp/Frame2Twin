@@ -9,8 +9,8 @@ The room in the demo is from the public Stanford Lounge dataset, and its depth c
 ## How it works
 
 1. **Photos.** It takes the sharpest frames from the video.
-2. **Depth.** Depth Anything 3 looks at 16 photos at a time and gives their depth and cameras. A second model gives the real size in metres.
-3. **Joining.** Every group has its own space and size. Neighbour groups share 4 photos, so the same pixels show how to put them together. When the camera comes back to an old place, that closes the loop and removes the drift.
+2. **Depth.** Depth Anything 3 looks at 20 photos at a time and gives their depth and cameras. A second model gives the real size in metres.
+3. **Joining.** Every group has its own space and size. Neighbour groups share 8 photos, so the same pixels show how to put them together. When the camera comes back to an old place, that closes the loop and removes the drift.
 4. **Model.** All depth images go into a grid of small cells, and only cells near a surface are kept.
 5. **Finding the camera.** It finds the same points in the new photo and in the model, and works out where the camera must be. If it is not sure, it says "not found".
 
